@@ -108,6 +108,10 @@ export function BasicAuthCard() {
               <FieldDescription>{t("settings.basicAuthPasswordHelp")}</FieldDescription>
             </Field>
             <FieldDescription>{t("settings.basicAuthSessionHelp")}</FieldDescription>
+<<<<<<< HEAD
+=======
+            <FieldDescription>{t("settings.basicAuthMcpNote")}</FieldDescription>
+>>>>>>> upstream/main
             {error ? (
               <p role="alert" className="text-destructive text-sm">
                 {t(error.key, { message: localizedError(error.cause, t) })}

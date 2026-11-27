@@ -8,6 +8,7 @@ import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
+import { apiFetch } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 function AuthenticatedImage({ src, alt, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) {
@@ -38,7 +39,7 @@ function AuthenticatedImage({ src, alt, ...props }: React.ImgHTMLAttributes<HTML
 
     const token = auth.getToken();
     setCaptureTimestamp(null);
-    fetch(imageSrc, {
+    apiFetch(imageSrc, {
       credentials: "same-origin",
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     })

@@ -10,6 +10,7 @@ const compiled = ts.transpileModule(fs.readFileSync(path.join(__dirname, "api.ts
 }).outputText;
 
 function client(response) {
+  response.headers ??= new Headers();
   const exports = {};
   const location = { href: "/setup" };
   const removed = [];
