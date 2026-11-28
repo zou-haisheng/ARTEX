@@ -769,10 +769,7 @@ export default function SystemSettingsPage() {
             {isSettingVisible("system", "settings.keywords.update") ? <UpdateCard /> : null}
             {isSettingVisible("system", "settings.keywords.backup") ? <BackupCard /> : null}
             {isSettingVisible("system", "settings.keywords.basicAuth") ? <BasicAuthCard /> : null}
-<<<<<<< HEAD
-=======
             {isSettingVisible("system", "settings.keywords.mcpServer") ? <McpServerCard /> : null}
->>>>>>> upstream/main
 
             <Card
               className={`${isSettingVisible("traffic", "settings.keywords.trafficCapture") ? "" : "hidden"} mb-4 break-inside-avoid md:mb-6`}
