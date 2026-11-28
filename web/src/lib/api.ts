@@ -42,7 +42,6 @@ import type {
   FindingCaseDetail,
   FindingCasePage,
   FindingCaseReviewRun,
-  FindingCaseSuggestion,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -55,9 +54,11 @@ import type {
   IntelligencePage,
   IntentAsset,
   InterceptApprovalFilter,
+  InterceptApprovalPage,
   InterceptApprovalRow,
   InterceptDetail,
   InterceptPending,
+  InterceptPendingSummary,
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
@@ -161,6 +162,20 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     throw new Error("访问验证已过期，正在重新验证");
   }
   return response;
+}
+
+export interface BackupStatus {
+  // 已上传、等待重启时恢复的备份。
+  pending: boolean;
+  // 本次启动时执行的恢复结果；未执行恢复时为 null。
+  last_restore: {
+    id?: string;
+    applied: boolean;
+    error?: string;
+    at: string;
+    source_version?: string;
+    backup_created_at?: string;
+  } | null;
 }
 
 export type McpServerScope = "read" | "task:create" | "task:control";
@@ -416,6 +431,33 @@ export const api = {
   version: () => http<{ version: string }>("/version", { cache: "no-store" }),
   systemMetrics: () => get<SystemMetrics>("/system/metrics"),
 
+  // ---- 一键备份 / 恢复 ----
+  backupStatus: () => get<BackupStatus>("/system/backup/status"),
+  // 备份包可能有数 GB：与任务文件下载一样先 HEAD 校验登录，再交给浏览器直接落盘（cookie 鉴权），不读进内存。
+  downloadBackup: async () => {
+    if (MOCK) throw new ApiError("演示模式不支持备份与恢复", "demo_backup_disabled");
+    const token = getToken();
+    const response = await apiFetch("/api/system/backup/export", {
+      method: "HEAD",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      const code = response.headers.get("X-Artex-Error-Code") ?? (response.status === 409 ? "backup_busy" : undefined);
+      throw new ApiError(`HEAD /system/backup/export: ${response.status}`, code);
+    }
+    const a = document.createElement("a");
+    a.href = "/api/system/backup/export";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  },
+  restoreBackup: (file: File) =>
+    http<{ ok: boolean; restore_id: string; version: string; created_at: string }>("/system/backup/restore", {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": "application/octet-stream" },
+    }),
+
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
@@ -483,7 +525,7 @@ export const api = {
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (
     id: string,
-    input: { name?: string; pinned?: boolean; remark?: string; share_global_assets?: boolean },
+    input: { name?: string; pinned?: boolean; remark?: string; share_global_assets?: boolean; worker_count?: number },
   ) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
@@ -825,19 +867,24 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ reason }),
     }),
-  findingCaseSuggestions: (task?: string) =>
-    get<FindingCaseSuggestion[]>(
-      `/exploration/finding-case-suggestions${task ? `?task_id=${encodeURIComponent(task)}` : ""}`,
+  autoMergeFindings: (filters?: Omit<FindingQuery, "page" | "pageSize">) =>
+    post<{ runs: { conversation_id: number; task_id: string }[]; skipped_busy?: number }>(
+      "/exploration/finding-case-review",
+      filters
+        ? {
+            filters: {
+              severity: filters.severity && filters.severity !== "all" ? filters.severity : undefined,
+              status: filters.status && filters.status !== "all" ? filters.status : undefined,
+              vulnclass: filters.vulnclass && filters.vulnclass !== "all" ? filters.vulnclass : undefined,
+              task_id: filters.task && filters.task !== "all" ? filters.task : undefined,
+              q: filters.query || undefined,
+              from: filters.from || undefined,
+              to: filters.to || undefined,
+              asset_scope: filters.assetScope || undefined,
+            },
+          }
+        : {},
     ),
-  resolveFindingCaseSuggestion: (id: string, accept: boolean, excludeIds?: string[]) =>
-    post<{ case_id: string }>(`/exploration/finding-case-suggestions/${id}`, {
-      accept,
-      ...(excludeIds && excludeIds.length > 0 ? { exclude_ids: excludeIds } : {}),
-    }),
-  reviewFindingCases: (ids: string[]) =>
-    post<{ runs: { conversation_id: number; task_id: string }[] }>("/exploration/finding-case-review", {
-      finding_ids: ids,
-    }),
   regenerateFindingCase: (id: string, contextTask?: string) =>
     post<{ runs: { conversation_id: number; task_id: string }[] }>(
       `/exploration/finding-case-review${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
@@ -963,13 +1010,46 @@ export const api = {
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
-  // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
+  // 保存漏洞的可编辑字段(列表行内编辑与详情页编辑/备注共用),只传出现的字段。
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
+    fields: {
+      name?: string;
+      vulnclass?: string;
+      severity?: Severity;
+      status?: FindingStatus;
+      summary?: string;
+      evidence?: string;
+      report?: string;
+      remark?: string;
+    },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  // 批量一键清理漏洞:按范围(当前筛选/全部/已勾选)移除 findings 记录及来源探索节点。
+  cleanupFindings: (opts: {
+    scope: "filtered" | "all" | "selected";
+    filters?: Omit<FindingQuery, "page" | "pageSize">;
+    ids?: string[];
+  }) => {
+    const body: Record<string, unknown> = { scope: opts.scope };
+    if (opts.scope === "selected") {
+      body.ids = opts.ids ?? [];
+    } else if (opts.scope === "filtered" && opts.filters) {
+      const f = opts.filters;
+      body.filters = {
+        ...(f.severity && f.severity !== "all" ? { severity: f.severity } : {}),
+        ...(f.status && f.status !== "all" ? { status: f.status } : {}),
+        ...(f.vulnclass && f.vulnclass !== "all" ? { vulnclass: f.vulnclass } : {}),
+        ...(f.task && f.task !== "all" ? { task_id: f.task } : {}),
+        ...(f.query?.trim() ? { q: f.query.trim() } : {}),
+        ...(f.from ? { from: f.from } : {}),
+        ...(f.to ? { to: f.to } : {}),
+        ...(f.assetScope ? { asset_scope: f.assetScope } : {}),
+      };
+    }
+    return del<{ deleted: number }>("/exploration/findings", body);
+  },
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
@@ -1603,7 +1683,17 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
 
   // ---- intercept pending (ask) ----
-  interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  interceptPending: (taskId?: string) =>
+    get<{ pending: InterceptPending[] }>(
+      taskId ? `/intercept/pending?task_id=${encodeURIComponent(taskId)}` : "/intercept/pending",
+    ).then((r) => arr(r.pending)),
+  interceptPendingSummary: (taskId?: string): Promise<InterceptPendingSummary> =>
+    get<{ count?: number; agent_names?: string[] }>(
+      taskId ? `/intercept/pending/summary?task_id=${encodeURIComponent(taskId)}` : "/intercept/pending/summary",
+    ).then((r) => ({
+      count: r.count ?? 0,
+      agent_names: arr(r.agent_names),
+    })),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
@@ -1613,21 +1703,38 @@ export const api = {
     ),
   interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
   interceptHistory: () => get<{ items: InterceptApprovalRow[] }>("/intercept/history").then((r) => arr(r.items)),
-  interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/history?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
+  interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}): Promise<InterceptApprovalPage> =>
+    get<{
+      items: InterceptApprovalRow[];
+      total?: number;
+      total_approximate?: boolean;
+      total_capped?: boolean;
+      has_more?: boolean;
+    }>(`/intercept/history?${interceptPageQuery(page, size, filter)}`).then((r) => ({
       items: arr(r.items),
       total: r.total ?? r.items?.length ?? 0,
+      total_approximate: Boolean(r.total_approximate),
+      total_capped: Boolean(r.total_capped),
+      has_more: Boolean(r.has_more),
     })),
-  interceptTask: (taskId: string) =>
-    get<{ items: InterceptApprovalRow[] }>(`/intercept/task/${taskId}`).then((r) => arr(r.items)),
-  interceptTaskPage: (taskId: string, page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
-    get<{ items: InterceptApprovalRow[]; total?: number }>(
-      `/intercept/task/${encodeURIComponent(taskId)}?${interceptPageQuery(page, size, filter)}`,
-    ).then((r) => ({
+  interceptTaskPage: (
+    taskId: string,
+    page = 1,
+    size = 20,
+    filter: InterceptApprovalFilter = {},
+  ): Promise<InterceptApprovalPage> =>
+    get<{
+      items: InterceptApprovalRow[];
+      total?: number;
+      total_approximate?: boolean;
+      total_capped?: boolean;
+      has_more?: boolean;
+    }>(`/intercept/task/${encodeURIComponent(taskId)}?${interceptPageQuery(page, size, filter)}`).then((r) => ({
       items: arr(r.items),
       total: r.total ?? r.items?.length ?? 0,
+      total_approximate: Boolean(r.total_approximate),
+      total_capped: Boolean(r.total_capped),
+      has_more: Boolean(r.has_more),
     })),
 
   // ---- intercept tool-config (全局工具拦截范围) ----

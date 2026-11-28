@@ -577,11 +577,13 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if !info.IsDir() && !info.Mode().IsRegular() {
 			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
-			// 无法还原符号链接。跳过而非整包失败：不读取链接目标(lstat，不越出目录树)，
-			// 也不写入 symlink 条目；链接指向树内时目标文件本身仍会被单独遍历归档。
-			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
+			// 无法还原符号链接、Unix socket、命名管道等特殊文件。跳过而非整包失败：
+			// 不跟随符号链接（lstat，不越出目录树），避免 tar.FileInfoHeader 对 socket
+			// 报错或 os.Open 对 FIFO 阻塞，也不写入不支持的条目；符号链接指向树内时目标
+			// 文件本身仍会被单独遍历归档。
+			log.Printf("[task-archive] 跳过%s（归档不支持，不影响其它文件）：%s", unsupportedArchiveEntryKind(info.Mode()), filepath.ToSlash(relative))
 			return nil
 		}
 		header, err := tar.FileInfoHeader(info, "")
@@ -638,6 +640,21 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	return originalSize, compressedSize, checksum, nil
 }
 
+func unsupportedArchiveEntryKind(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeSymlink != 0:
+		return "符号链接"
+	case mode&fs.ModeSocket != 0:
+		return "Unix socket"
+	case mode&fs.ModeNamedPipe != 0:
+		return "命名管道"
+	case mode&fs.ModeDevice != 0:
+		return "设备文件"
+	default:
+		return fmt.Sprintf("特殊文件(%s)", mode.Type())
+	}
+}
+
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -656,7 +673,13 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 	}
-	decoder, err := zstd.NewReader(file)
+	return extractTarZst(file, destination, maxArchiveFiles)
+}
+
+// extractTarZst unpacks a zstd-compressed tar stream of plain files and
+// directories into destination, refusing entries that would escape it.
+func extractTarZst(input io.Reader, destination string, maxFiles int) error {
+	decoder, err := zstd.NewReader(input)
 	if err != nil {
 		return err
 	}
@@ -676,17 +699,17 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
-			return errors.New("task archive exceeds extraction safety limits")
+		if entries > maxFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
+			return errors.New("archive exceeds extraction safety limits")
 		}
 		total += header.Size
 		clean := filepath.Clean(filepath.FromSlash(header.Name))
 		if clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("unsafe task archive path %q", header.Name)
+			return fmt.Errorf("unsafe archive path %q", header.Name)
 		}
 		target := filepath.Join(destination, clean)
 		if relative, err := filepath.Rel(destination, target); err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("unsafe task archive target %q", header.Name)
+			return fmt.Errorf("unsafe archive target %q", header.Name)
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
@@ -707,7 +730,7 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 				return err
 			}
 		default:
-			return fmt.Errorf("unsupported task archive entry type %d", header.Typeflag)
+			return fmt.Errorf("unsupported archive entry type %d", header.Typeflag)
 		}
 	}
 	return nil

@@ -3,8 +3,8 @@
 // §4.3 (planner) and §4.4 (work agent).
 //
 // Provider configuration is read from the environment so the system runs with
-// any Anthropic- or OpenAI-format endpoint. If no key is configured, FromEnv
-// returns ok=false and the exploration engine stays idle (an LLM is required).
+// any Anthropic-, OpenAI-, or Gemini-format endpoint. If no key is configured,
+// FromEnv returns ok=false and the exploration engine stays idle (an LLM is required).
 package agent
 
 import (
@@ -25,6 +25,7 @@ import (
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
 
@@ -140,15 +141,19 @@ func compactionConfig(windowTokens int) *compaction.Config {
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|gemini (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ARTEX_LLM_PROVIDER")
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
+	geminiKey := os.Getenv("GEMINI_API_KEY")
+	if geminiKey == "" {
+		geminiKey = os.Getenv("GOOGLE_API_KEY")
+	}
 
 	if prov == "" {
 		switch {
@@ -156,6 +161,8 @@ func FromEnv() (Config, bool) {
 			prov = "anthropic"
 		case oaiKey != "":
 			prov = "openai"
+		case geminiKey != "":
+			prov = "gemini"
 		default:
 			return Config{}, false
 		}
@@ -180,6 +187,13 @@ func FromEnv() (Config, bool) {
 		c.APIKey = oaiKey
 		if c.Model == "" {
 			c.Model = "gpt-5"
+		}
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = NormalizeGeminiBaseURL(c.BaseURL)
+		c.APIKey = geminiKey
+		if c.Model == "" {
+			c.Model = defaultGeminiModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -226,6 +240,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = NormalizeGeminiBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = defaultGeminiModel
+		}
 	default:
 		c.Format = llm.FormatAnthropic
 		// provider appends "/v1/messages".
@@ -247,7 +267,7 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses"/"gemini"/"jev").
 func (c Config) Provider() string {
 	if c.Jev {
 		return "jev"
@@ -257,6 +277,8 @@ func (c Config) Provider() string {
 		return "openai"
 	case llm.FormatOpenAIResponses:
 		return "openai-responses"
+	case FormatGemini:
+		return "gemini"
 	}
 	return "anthropic"
 }
@@ -288,6 +310,9 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 		return nil, err
 	}
 	client.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
+	if c.Format == FormatGemini {
+		return newGeminiProvider(c, client)
+	}
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,
@@ -313,8 +338,9 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
-// authentication failures, network errors, and server failures are excluded.
+// billing, credit, quota, or account/plan usage-limit exhaustion signals.
+// Generic 429/rate-limit text, authentication failures, network errors, and
+// server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
@@ -336,6 +362,8 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
+		"gousagelimiterror", "usage limit reached", "usage_limit_reached",
+		"usage limit exceeded", "exceeded your usage limit", "reached your usage limit",
 		"余额不足", "额度不足", "额度已用尽", "欠费",
 	}
 	for _, marker := range markers {
@@ -495,12 +523,14 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
 	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      8192,
-		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
+		Provider:               prov,
+		Tools:                  []actool.CoreTool{},
+		DisableBackgroundTasks: true,
+		SystemPrompt:           []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
+		PermissionMode:         acperm.ModeBypass,
+		MaxTurns:               1,
+		MaxTokens:              8192,
+		NonStreaming:           !c.Stream, // 用该 profile 的真实收发模式做连接测试
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {

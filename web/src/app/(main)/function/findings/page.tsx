@@ -12,12 +12,14 @@ import {
   InfoIcon,
   SearchIcon,
   ShieldAlertIcon,
+  SparklesIcon,
+  Trash2Icon,
   TriangleAlertIcon,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { FindingCaseList } from "@/components/finding-case-list";
+import { FindingCaseList, FindingCaseReviewPanel } from "@/components/finding-case-list";
 import { FindingDateFilter, type FindingDateRange } from "@/components/finding-date-filter";
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { StatusBadge } from "@/components/status-badge";
@@ -285,6 +287,11 @@ export default function FindingsPage() {
   const [includeOriginals, setIncludeOriginals] = React.useState(false);
   const [reviewing, setReviewing] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
+  const [cleanupOpen, setCleanupOpen] = React.useState(false);
+  const [cleanupScope, setCleanupScope] = React.useState<"filtered" | "all" | "selected">("all");
+  const [cleaning, setCleaning] = React.useState(false);
+  const [caseRefreshKey, setCaseRefreshKey] = React.useState(0);
+  const [reviewRefreshKey, setReviewRefreshKey] = React.useState(0);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -310,6 +317,23 @@ export default function FindingsPage() {
   function openExport() {
     setExportScope(selectedIds.size > 0 ? "selected" : "filtered");
     setExportOpen(true);
+  }
+
+  const hasActiveFilters =
+    severity !== "all" ||
+    status !== "all" ||
+    vulnclass !== "all" ||
+    task !== "all" ||
+    query !== "" ||
+    Boolean(dateRange.from) ||
+    Boolean(dateRange.to) ||
+    (view === "asset" && assetScope !== null);
+
+  function openCleanup() {
+    if (selectedIds.size > 0) setCleanupScope("selected");
+    else if (hasActiveFilters && stats.total > 0) setCleanupScope("filtered");
+    else setCleanupScope("all");
+    setCleanupOpen(true);
   }
 
   async function doExport() {
@@ -723,7 +747,7 @@ export default function FindingsPage() {
         setEdit(null);
         return;
       }
-      setEdit({ name: f.name ?? "", vulnclass: f.vulnclass, severity: f.severity });
+      setEdit({ name: f.name ?? "", vulnclass: f.vulnclass, severity: f.severity, remark: f.remark ?? "" });
       if (!f.finding_id || reports[key]) return;
       const fid = f.finding_id;
       setReports((r) => ({ ...r, [key]: { status: "loading", text: "" } }));
@@ -745,11 +769,18 @@ export default function FindingsPage() {
           name: edit.name.trim(),
           vulnclass: edit.vulnclass.trim(),
           severity: edit.severity,
+          remark: edit.remark.trim(),
         });
         setFindings((cur) =>
           cur.map((x) =>
             isSameFinding(x, f)
-              ? { ...x, name: updated.name, vulnclass: updated.vulnclass, severity: updated.severity }
+              ? {
+                  ...x,
+                  name: updated.name,
+                  vulnclass: updated.vulnclass,
+                  severity: updated.severity,
+                  remark: updated.remark,
+                }
               : x,
           ),
         );
@@ -791,6 +822,103 @@ export default function FindingsPage() {
     [refreshAfterMutation, refreshStats, setFindings, liveUI],
   );
 
+  async function doCleanup() {
+    if (cleaning) return;
+    setCleaning(true);
+    try {
+      const res = await api.cleanupFindings({
+        scope: cleanupScope,
+        filters: {
+          severity,
+          status,
+          vulnclass,
+          task,
+          query,
+          sort,
+          ...dateRange,
+          assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
+        },
+        ids: [...selectedIds],
+      });
+      setCleanupOpen(false);
+      setSelectedIds(new Set());
+      setExpanded(null);
+      setEdit(null);
+      setReports({});
+      setPage(1);
+      setFlatPage(1);
+      setExpandedGroups(new Set());
+      setGroupFindings({});
+      if (view === "asset" && cleanupScope === "all") {
+        setAssetScope(null);
+      }
+      setCaseRefreshKey((v) => v + 1);
+      void refreshStats();
+      if (view === "asset") {
+        void loadFlat();
+        void loadAssetTree();
+      } else if (view === "flat") {
+        void loadFlat();
+      } else if (view === "grouped") {
+        void refreshGroups();
+      }
+      if (res.deleted > 0) {
+        toast.success(t("findingsCleanup.success", { count: res.deleted }));
+      } else {
+        toast.info(t("findingsCleanup.empty"));
+      }
+    } catch (e) {
+      toast.error(t("findingsCleanup.failed", { message: (e as Error).message }));
+    } finally {
+      setCleaning(false);
+    }
+  }
+
+  const refreshAfterAutoMerge = React.useCallback(() => {
+    void refreshStats();
+    if (view === "cases") {
+      setCaseRefreshKey((v) => v + 1);
+    } else if (view === "asset") {
+      void loadFlat();
+      void loadAssetTree();
+    } else if (view === "flat") {
+      void loadFlat();
+    } else if (view === "grouped") {
+      void refreshGroups();
+    }
+  }, [loadAssetTree, loadFlat, refreshGroups, refreshStats, view]);
+
+  async function doAutoMerge() {
+    if (reviewing) return;
+    setReviewing(true);
+    try {
+      const res = await api.autoMergeFindings({
+        severity,
+        status,
+        vulnclass,
+        task,
+        query,
+        ...dateRange,
+        assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
+      });
+      setReviewRefreshKey((v) => v + 1);
+      if (res.runs.length > 0) {
+        if (res.skipped_busy && res.skipped_busy > 0) {
+          toast.success(
+            t("findingsAutoMerge.startedWithSkipped", { count: res.runs.length, skipped: res.skipped_busy }),
+          );
+        } else {
+          toast.success(t("findingsAutoMerge.started", { count: res.runs.length }));
+        }
+      } else {
+        toast.info(t("findingsAutoMerge.empty"));
+      }
+    } catch (e) {
+      toast.error(t("findingsAutoMerge.failed", { message: (e as Error).message }));
+    } finally {
+      setReviewing(false);
+    }
+  }
   const openDeepen = React.useCallback((f: Finding) => {
     setDeepenFinding(f);
     setDeepenDescription("");
@@ -1032,29 +1160,32 @@ export default function FindingsPage() {
             <Button
               size="sm"
               variant="outline"
-              disabled={reviewing || selectedIds.size === 0}
-              onClick={async () => {
-                setReviewing(true);
-                try {
-                  await api.reviewFindingCases([...selectedIds]);
-                  toast.success(ui("screen.25ffb72f4218ca"));
-                } catch (e) {
-                  toast.error((e as Error).message);
-                } finally {
-                  setReviewing(false);
-                }
-              }}
+              disabled={reviewing || (statsLoaded && stats.total < 2)}
+              onClick={doAutoMerge}
             >
-              {reviewing ? <Spinner /> : null}
-              {ui("screen.786fe65bb61d85")}
-              {selectedIds.size}
-              {ui("punctuation.f2e44c6c95")}
+              {reviewing ? <Spinner /> : <SparklesIcon />}
+              {reviewing ? t("findingsAutoMerge.running") : t("findingsAutoMerge.button")}
             </Button>
             <Button size="sm" variant="outline" onClick={openExport}>
               <DownloadIcon /> {ui("screen.76420433f22d1c")}
             </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={cleaning || (statsLoaded && !hasActiveFilters && stats.total === 0 && selectedIds.size === 0)}
+              onClick={openCleanup}
+            >
+              <Trash2Icon /> {t("findingsCleanup.button")}
+            </Button>
           </div>
         </div>
+
+        <FindingCaseReviewPanel
+          taskId={task === "all" || task === UNASSIGNED_TASK ? undefined : task}
+          refreshKey={reviewRefreshKey}
+          onChange={refreshAfterAutoMerge}
+        />
 
         {view === "flat" && flatListCard}
 
@@ -1121,6 +1252,8 @@ export default function FindingsPage() {
             query={{ severity, status, vulnclass, task, query, sort, ...dateRange }}
             selectedIds={selectedIds}
             onSelect={toggleSelected}
+            showReviewPanel={false}
+            refreshKey={caseRefreshKey}
           />
         )}
         {view === "grouped" && (
@@ -1390,6 +1523,62 @@ export default function FindingsPage() {
             </Button>
             <Button onClick={doExport} disabled={exporting || (exportScope === "selected" && selectedIds.size === 0)}>
               <DownloadIcon /> {exporting ? ui("screen.dce6e572314e88") : ui("screen.76420433f22d1c")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={cleanupOpen}
+        onOpenChange={(open) => {
+          if (!cleaning) setCleanupOpen(open);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("findingsCleanup.title")}</DialogTitle>
+            <DialogDescription>{t("findingsCleanup.description")}</DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-2 py-1">
+            <span className="text-muted-foreground text-xs">{t("findingsCleanup.scopeLabel")}</span>
+            <RadioGroup value={cleanupScope} onValueChange={(v) => setCleanupScope(v as typeof cleanupScope)}>
+              <label
+                htmlFor="cleanup-scope-filtered"
+                className={cn("flex items-center gap-2 text-sm", stats.total === 0 && "text-muted-foreground")}
+              >
+                <RadioGroupItem id="cleanup-scope-filtered" value="filtered" disabled={stats.total === 0} />
+                {t("findingsCleanup.scopeFiltered", { count: stats.total })}
+              </label>
+              <label
+                htmlFor="cleanup-scope-selected"
+                className={cn("flex items-center gap-2 text-sm", selectedIds.size === 0 && "text-muted-foreground")}
+              >
+                <RadioGroupItem id="cleanup-scope-selected" value="selected" disabled={selectedIds.size === 0} />
+                {t("findingsCleanup.scopeSelected", { count: selectedIds.size })}
+              </label>
+              <label htmlFor="cleanup-scope-all" className="flex items-center gap-2 text-sm">
+                <RadioGroupItem id="cleanup-scope-all" value="all" />
+                {t("findingsCleanup.scopeAll")}
+              </label>
+            </RadioGroup>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCleanupOpen(false)} disabled={cleaning}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={doCleanup}
+              disabled={
+                cleaning ||
+                (cleanupScope === "selected" && selectedIds.size === 0) ||
+                (cleanupScope === "filtered" && stats.total === 0)
+              }
+            >
+              {cleaning ? <Spinner data-icon="inline-start" /> : <Trash2Icon />}
+              {cleaning ? t("findingsCleanup.cleaning") : t("findingsCleanup.confirm")}
             </Button>
           </DialogFooter>
         </DialogContent>

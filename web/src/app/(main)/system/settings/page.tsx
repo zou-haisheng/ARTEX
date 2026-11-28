@@ -30,6 +30,7 @@ import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSend
 import type { EgressReport, LLMProfile, ProxyPoolEntry, Settings, WorkerPool } from "@/lib/types";
 
 import { useEgressIp } from "../../_components/egress-ip-banner";
+import { BackupCard } from "./_components/backup-card";
 import { BasicAuthCard } from "./_components/basic-auth-card";
 import { McpServerCard } from "./_components/mcp-server-card";
 import { UpdateCard } from "./_components/update-card";
@@ -39,17 +40,17 @@ export default function SystemSettingsPage() {
   const [credentialAgent, setCredentialAgent] = React.useState(false);
   const [credentialBinding, setCredentialBinding] = React.useState(false);
   const [savingCredentials, setSavingCredentials] = React.useState(false);
-  const [intelligenceEnabled, setIntelligenceEnabled] = React.useState(false);
+  const [intelligenceEnabled, setIntelligenceEnabled] = React.useState(true);
   const [taskAutoTitleEnabled, setTaskAutoTitleEnabled] = React.useState(false);
   const [chatAutoTitleEnabled, setChatAutoTitleEnabled] = React.useState(false);
   const [savingIntelligence, setSavingIntelligence] = React.useState(false);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
-  const [browserScreenshot, setBrowserScreenshot] = React.useState(false);
-  const [browserScreenshotTimestamp, setBrowserScreenshotTimestamp] = React.useState(false);
+  const [browserScreenshot, setBrowserScreenshot] = React.useState(true);
+  const [browserScreenshotTimestamp, setBrowserScreenshotTimestamp] = React.useState(true);
   const [opsecEnabled, setOpsecEnabled] = React.useState(false);
   const [settingQuery, setSettingQuery] = React.useState("");
   const [activeCategory, setActiveCategory] = React.useState("system");
-  const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
+  const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(true);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
   const [braveKeySet, setBraveKeySet] = React.useState(false);
@@ -122,14 +123,14 @@ export default function SystemSettingsPage() {
   const apply = React.useCallback((s: Settings) => {
     setCredentialAgent(!!s.credential_agent_enabled);
     setCredentialBinding(!!s.credential_traffic_binding);
-    setIntelligenceEnabled(!!s.task_intelligence_enabled);
+    setIntelligenceEnabled(s.task_intelligence_enabled !== false);
     setTaskAutoTitleEnabled(!!s.task_auto_title_enabled);
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
-    setBrowserScreenshot(!!s.browser_screenshot_enabled);
-    setBrowserScreenshotTimestamp(!!s.browser_screenshot_timestamp_enabled);
+    setBrowserScreenshot(s.browser_screenshot_enabled !== false);
+    setBrowserScreenshotTimestamp(s.browser_screenshot_timestamp_enabled !== false);
     setOpsecEnabled(!!s.opsec_enabled);
-    setAgentTrafficBinding(!!s.agent_traffic_binding);
+    setAgentTrafficBinding(s.agent_traffic_binding !== false);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
     setBraveKeySet(!!s.brave_key_set);
@@ -766,6 +767,7 @@ export default function SystemSettingsPage() {
 
           <div className="flex flex-col divide-y rounded-xl border bg-card/30 px-3 [&>[data-slot=card]]:mb-0 [&>[data-slot=card]]:rounded-none [&>[data-slot=card]]:bg-transparent [&>[data-slot=card]]:py-4 [&>[data-slot=card]]:ring-0">
             {isSettingVisible("system", "settings.keywords.update") ? <UpdateCard /> : null}
+            {isSettingVisible("system", "settings.keywords.backup") ? <BackupCard /> : null}
             {isSettingVisible("system", "settings.keywords.basicAuth") ? <BasicAuthCard /> : null}
 <<<<<<< HEAD
 =======
@@ -1734,8 +1736,8 @@ export default function SystemSettingsPage() {
                 </CardTitle>
                 <CardDescription>
                   {t("settings.workersHelpStart")}
-                  <b>{t("settings.futureTasksOnly")}</b>
-                  {t("settings.runningTasksUnchanged")}
+                  <b>{t("settings.workersLiveUpdate")}</b>
+                  {t("settings.workersDrainHelp")}
                 </CardDescription>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
