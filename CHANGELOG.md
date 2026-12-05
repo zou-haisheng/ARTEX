@@ -4,6 +4,45 @@
 
 ## [Unreleased]
 
+## [0.3.35] - 2026-12-04
+
+### 核心架构亮点（容器化沙箱与透明代理网关）
+
+- **任务/对话级容器沙箱隔离（`artex-sandbox`）**：每个任务与对话在独立非 root Docker 容器中运行 Bash、脚本与 Playwright 浏览器；主控通过 `docker-socket-proxy` 最小权限管理容器，沙箱网桥禁用容器间互通（`enable_icc=false`），支持内存/CPU/PIDs/SHM 限额与闲置/完结自动停机。
+- **全流量透明代理网关（`artex-gateway`）**：采用 TUN + gVisor netstack（含策略路由自愈）在宿主机网络层统一接管沙箱 TCP / DNS / UDP / ICMP 流量，硬阻断沙箱直连外网 NAT；启用代理或代理池后自动通过上游代理转发原始 TCP 与 DNS-over-TCP，并默认阻断直连 UDP/ICMP 防止泄露真实出口 IP。
+- **代理池与单容器级路由控制**：支持代理池定时轮换、健康检查冷却、故障切换与全池异常自动暂停续跑，并支持按任务/对话/定时任务容器维度独立设置出口策略（继承全局代理池、绑定指定代理节点、自定义代理或直连）。
+
+### 本版本新增与改进
+
+- **宿主机沙箱升级命令完善与旧编排拦截**：沙箱容器页与系统设置沙箱卡片在本地模式下区分展示 **git clone 部署**（`git pull --ff-only && ./update.sh --upgrade --tag <version> --skip-git-pull`）与 **非 git 部署**（自动备份旧 `docker-compose.yml` 并同步对应版本编排与脚本）两套一键复制命令；`scripts/deploy-lib.sh` 新增 `validate_sandbox_compose` 校验，拦截缺少 `docker-socket-proxy` / `artex-gateway` / `ARTEX_SANDBOX_MODE` 的旧版 2 服务 `docker-compose.yml`，并在部署快照中同步备份与回滚 `docker-compose.yml`。
+- **Shell 脚本按系统时区自动切换中英文**：`install.sh`、`update.sh`、`scripts/deploy-lib.sh`、`start.sh`、`build.sh`、`dev.sh`、`reset-password.sh` 按宿主机时区自动选择中文或英文输出（大中华区时区输出中文，其余时区输出英文，并支持 `ARTEX_LANG=zh|en` 显式覆盖）。
+- **更新弹窗与发布说明优化**：系统设置「版本与更新」弹窗中的「单容器版 → 沙箱隔离版」不可回滚提示改为仅在 Docker 非沙箱模式下显示，避免已是沙箱隔离版的用户在后续常规升级时看到误导提示；GitHub Release 工作流自动提取 `CHANGELOG.md` 对应版本说明并附带 `artex` / `artex-gateway` / `artex-sandbox` 三套多架构镜像信息。
+- **沙箱镜像瘦身（`artex-sandbox`）**：改为从官方 `node:22-bookworm-slim` 复制 Node.js 运行时（不再引入 NodeSource 头文件与 gnupg），以 Chromium 最小运行库 + 中文字体替代 `playwright install --with-deps` 拉入的 Xvfb / Mesa / LLVM / 多语种字体，跳过未使用的 `chromium-headless-shell`，裁剪 WidevineCdm 与非中英文语言包并清理 npm 缓存；未压缩体积约 2.38 GB → 1.29 GB（-46%），压缩体积约 614 MB → 339 MB（-45%），Playwright MCP / CLI 截图（含中文页面）验证正常。
+- **修复部署目录名为 `ARTEX` 时外部无法访问、升级健康检查返回 403 并自动回滚**：主服务同时连接内部网络和沙箱网络，Docker 按网络名字母顺序选择默认网络与端口发布目标；compose 自动生成的 `artex_artex-internal` 排在 `artex-sandbox` 之后，导致 `8787/8788` 被转发到沙箱网桥——从其他机器访问超时，宿主机本机访问（`update.sh` 健康检查、`artex-gateway` 策略同步）被误判为沙箱来源而返回 403。现将内部网络固定命名为 `artex-internal`（始终排在沙箱网络之前），并在自定义 `ARTEX_SANDBOX_NETWORK` 排序靠前时给出警告；作为兜底，主服务启动时自动读取沙箱网络的全部网关地址（IPv4 / IPv6）并不再将其视为沙箱来源。无需用户修改任何配置。
+- **沙箱网段冲突自动检测**：`install.sh` / `update.sh` 在创建沙箱网络前检查默认网段 `172.30.0.0/16` 是否与本机网卡、路由（含 VPN）或其他 Docker 网络重叠，冲突时自动改用空闲的备选网段（`10.230.0.0/16` 起）并写入 `.env`；已存在的沙箱网络沿用原网段，用户手动指定的网段保持不变；`artex-sandbox-firewall.sh` 未设置网段变量时直接从 Docker 读取实际网段。
+- **修复从无网关旧版本升级失败后回滚报错**：快照中没有网关镜像时，回滚依次改用本机已有的目标版本、`latest` 或任意本地 `artex-gateway` 镜像，回滚启动加 `--no-build`，不再因找不到快照标签而去构建 `Dockerfile.gateway`。
+- **`update.sh` 拉取新代码后自动换用新脚本**：脚本与 `scripts/deploy-lib.sh` 在 `git pull` 前已读入内存，过去拉到新版后本次升级仍按旧逻辑执行；现在若拉取后这两个文件有变化，会用新版脚本自动重新执行一次（带原参数、跳过二次拉取，不会循环）。v0.3.32 及更早版本自带的旧 `update.sh` 无法回溯修改，拉取新代码后会在 compose 校验处停下并提示「请再运行一次 `./update.sh --upgrade`」，第二次运行即使用新脚本完成升级。
+
+## [0.3.34] - 2026-12-04
+
+### 新增与改进
+
+- 沙箱容器页与设置页沙箱卡片在本地模式下新增宿主机升级指引：展示 `git pull` 与 `./update.sh --upgrade --tag <version>` 一键复制命令，说明网页更新仅替换容器内主控程序，切换到 Docker 沙箱模式后自动隐藏该提示卡片。
+- 仓库主页新增英文版 [README_EN.md](README_EN.md)（默认保持中文 `README.md` 并支持顶部互相切换），并在截图预览前补充链式反应「开源守护计划」说明与申请链接。
+
+## [0.3.33] - 2026-12-04
+
+### 新增与改进
+
+- 容器级沙箱隔离与全流量透明代理网关（#217、#218）：Worker 与对话工具默认在独立非 root Docker 容器（`artex-sandbox`）中执行，独立透明网关（`artex-gateway`，TUN/gVisor netstack + 15 秒策略路由自愈）统一接管沙箱 TCP/DNS/UDP 流量与出口黑名单，支持任务/对话/定时任务按容器粒度路由到指定代理或代理池。
+- 统一 Docker 部署为单一沙箱隔离架构：移除单容器版镜像与双版本维护分支，升级脚本（`install.sh` / `update.sh`）支持旧版工作区权限自动校准与快照自动回滚；设置页升级按钮新增 `单容器版（standalone）→ 沙箱隔离版（sandbox）` 迁移与不可回滚安全提示弹窗。
+- 定时任务日历工作台与 `@schedule` / `@task` 对话引用：重构定时任务为月/周/日/年多视图交互日历（月视图泳道、周/日固定滚动时间网格、年视图弹层与服务端时钟），支持对话中直接引用任务与定时任务进行编排。
+- 仪表盘与设置页模块化升级：仪表盘新增漏洞、容器环境与生命周期趋势图；设置页按分类拆分为模块化配置卡片；发现页恢复可滚动数据包查看器并优化工具栏折行。
+
+### 修复
+
+- 修复沙箱命令输出截断、扫描拨号槽位泄漏、TCP/53 误报、对话沙箱状态展示错位与 `spawn_task` 轮询问题，并新增异常流量存储开关。
+
 ## [0.3.32] - 2026-11-27
 
 ### 新增与改进
