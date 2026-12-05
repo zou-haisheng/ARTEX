@@ -1,27 +1,16 @@
 <div align="center">
 
-# ARTEX
+# ARTEX: No hard-coded security restrictions!!!
 
 AI Autonomous Penetration Testing System (Go Backend + Next.js Frontend)
 
 [简体中文](README.md) | **English**
 
-<p>
-  <a href="https://www.chainreactors.ai" target="_blank" rel="noopener noreferrer">
-    <img src="screenshots/chainreactors.png" alt="ChainReactors" height="45" />
-  </a>
-</p>
-
 </div>
-
----
-
-> **ChainReactors Open Source Guardian Program**: Free CYBER AI security testing credits worth ¥30,000/month (3 months complimentary) for open-source infrastructure projects, with hands-on remediation assistance from our security team — zero-barrier support for the open-source community.
-> Link: [chainreactors.ai/guardian](https://www.chainreactors.ai/guardian/)
 
 ## Screenshots
 
-> Try the full interactive UI in the [Live Demo](https://artex-demo-ruoji6.vercel.app/).
+> Try the full interactive UI in the [Live Demo](https://artex-demo-zou-haisheng.vercel.app/).
 
 | Dashboard (Overview / Token Usage / Activity Stream) | Task List |
 | :---: | :---: |
@@ -75,7 +64,7 @@ Release pipeline: official release packages, `SHA256SUMS`, and Docker images suc
 
 ### Initial Vercel Setup
 
-1. Create an empty project in your Vercel account (e.g. `artex-demo-ruoji6`). Leave **Git disconnected** to avoid deploying on every commit; `web/vercel.json` also disables automatic Git deployments.
+1. Create an empty project in your Vercel account (e.g. `artex-demo-zou-haisheng`). Leave **Git disconnected** to avoid deploying on every commit; `web/vercel.json` also disables automatic Git deployments.
 2. Under **Settings → Build and Deployment**, select **Next.js** and Node.js **22.x**, set Install Command to `npm ci`, Build Command to `npm run build`, and leave Output Directory at default. **Leave Root Directory empty**: the workflow invokes Vercel CLI from the checked-out `web/` directory and must not nest `web` twice.
 3. Under **Environment Variables**, add `NEXT_PUBLIC_MOCK=1` for at least **Production**. Do not set `NEXT_EXPORT=1`, and do not configure database credentials or LLM keys.
 4. Copy **Project ID** from **Settings → General**, and **Team ID** from team **Settings → General** (used as `VERCEL_ORG_ID`). Verify your production domain under **Domains**.
@@ -87,11 +76,11 @@ Add the following GitHub Actions **Variables** on the same settings page:
 | --- | --- |
 | `VERCEL_ORG_ID` | Vercel Team ID |
 | `VERCEL_PROJECT_ID` | Vercel Project ID |
-| `DEMO_URL` | Fixed public production URL with `https://`, e.g. `https://artex-demo-ruoji6.vercel.app` |
+| `DEMO_URL` | Fixed public production URL with `https://`, e.g. `https://artex-demo-zou-haisheng.vercel.app` |
 
 ### First Deployment & Retries
 
-After merging the configuration into the default branch, open **Actions → deploy-demo → Run workflow**, choose branch `main`, and leave `tag` empty or enter the latest official release tag (e.g. `v0.3.21`). The workflow only accepts published stable releases containing all five platform archives and `SHA256SUMS`, and can also deploy historical releases created before this workflow existed—no need to recreate releases or move tags.
+After merging the configuration into the default branch, open **Actions → deploy-demo → Run workflow**, choose branch `main`, and leave `tag` empty or enter the latest official release tag (e.g. `v0.3.35`). The workflow only accepts published stable releases containing all five platform archives and `SHA256SUMS`, and can also deploy historical releases created before this workflow existed—no need to recreate releases or move tags.
 
 The workflow configures the dedicated demo project with framework Next.js, Node 22.x, empty root directory, `npm ci`, `npm run build`, `NEXT_PUBLIC_MOCK=1` in Production, and binds `DEMO_URL`. Use a dedicated Vercel project, as subsequent deployments maintain these settings.
 
@@ -110,7 +99,7 @@ The release workflow directly calls `demo.yml` because releases created with `GI
 ### Option 1: One-Click Install Script (Recommended)
 
 ```bash
-git clone https://github.com/RuoJi6/ARTEX.git
+git clone https://github.com/zou-haisheng/ARTEX.git
 cd ARTEX
 ./install.sh
 ```
@@ -130,14 +119,14 @@ Once started, open **http://localhost:8787** (first visit redirects to `/setup` 
 ### Option 2: Docker Compose (Manual)
 
 ```bash
-git clone https://github.com/RuoJi6/ARTEX.git
+git clone https://github.com/zou-haisheng/ARTEX.git
 cd ARTEX
 cp .env.example .env          # Set POSTGRES_PASSWORD, ARTEX_HOST_DATA_DIR, ARTEX_GATEWAY_TOKEN
 docker compose up -d          # Starts postgres + docker-socket-proxy + artex + artex-gateway
 # → http://localhost:8787
 ```
 
-All images support `linux/amd64` and `linux/arm64`: `ruoji6/artex:<tag>` + `ruoji6/artex-gateway:<tag>` + `ruoji6/artex-sandbox:<tag>` (default `latest`).
+All images support `linux/amd64` and `linux/arm64`: `zou-haisheng/artex:<tag>` + `zou-haisheng/artex-gateway:<tag>` + `zou-haisheng/artex-sandbox:<tag>` (default `latest`).
 
 #### Memory & Process Protection
 
@@ -150,7 +139,7 @@ Remote MCP servers can use `http` (Streamable HTTP) or `sse` (legacy SSE) in Sys
 
 ### Option 3: Prebuilt Binaries (Releases)
 
-Download the archive for your platform from [Releases](https://github.com/RuoJi6/ARTEX/releases). Extracting gives `artex` + `start.sh` (`start.bat` on Windows) + `skills/` + `config.example.json`. Choose `linux-arm64` for Linux ARM64 (including ARM64 Kali) or `linux-amd64` for x86_64:
+Download the archive for your platform from [Releases](https://github.com/zou-haisheng/ARTEX/releases). Extracting gives `artex` + `start.sh` (`start.bat` on Windows) + `skills/` + `config.example.json`. Choose `linux-arm64` for Linux ARM64 (including ARM64 Kali) or `linux-amd64` for x86_64:
 
 ```bash
 cp config.example.json config.json   # Configure database connection
@@ -212,7 +201,7 @@ Under **System Settings → System & Account → Backup & Migration**:
 
 Open **System Settings** (`/system/settings`) and use the **Version and Updates** card to check and install updates without logging into the server.
 
-Builds from this repository check the latest stable GitHub Release on `RuoJi6/ARTEX`, skipping drafts and pre-releases. Legacy upstream builds point to the original repository, so the first switch requires manually installing a build from this repository; subsequent higher semver releases can be upgraded directly in the UI. Pushing to `main` or pushing a tag without publishing a GitHub Release does not produce an installable update.
+Builds from this repository check the latest stable GitHub Release on `zou-haisheng/ARTEX`, skipping drafts and pre-releases. Legacy upstream builds point to the original repository, so the first switch requires manually installing a build from this repository; subsequent higher semver releases can be upgraded directly in the UI. Pushing to `main` or pushing a tag without publishing a GitHub Release does not produce an installable update.
 
 Clicking **Update** downloads the platform package → verifies `SHA256SUMS` → smoke-tests the new binary with `-h` → stages `artex.new` → exits so `start.sh` / `start.bat` restarts and swaps the binary. The UI automatically waits for the new version and refreshes.
 
@@ -226,12 +215,12 @@ Clicking **Update** downloads the platform package → verifies `SHA256SUMS` →
 
 ### Maintainers: Releasing via GitHub Actions
 
-Release workflow: `.github/workflows/release.yml`. Pushing a release tag triggers the build, or re-run a failed release via **Actions → release → Run workflow** with an existing tag. Tags must match `vMAJOR.MINOR.PATCH` (e.g. `v0.3.17`) and be higher than currently deployed versions:
+Release workflow: `.github/workflows/release.yml`. Pushing a release tag triggers the build, or re-run a failed release via **Actions → release → Run workflow** with an existing tag. Tags must match `vMAJOR.MINOR.PATCH` (e.g. `v0.3.35`) and be higher than currently deployed versions:
 
 ```bash
 git push origin main
-git tag v0.3.17
-git push origin v0.3.17
+git tag v0.3.35
+git push origin v0.3.35
 ```
 
 The workflow pins the tagged commit, exports the frontend with Node.js 22, cross-compiles all five platform binaries with the Go version from `go.mod`, and produces zip archives plus `SHA256SUMS`. AMD64 and ARM64 Docker images are built on native runners and smoke-tested against a temporary PostgreSQL instance before publishing multi-arch version and `latest` tags (`artex`, `artex-gateway`, `artex-sandbox`). Once images succeed, archives and checksums are uploaded and the GitHub Release is published. Published releases cannot be overwritten—cut a new tag instead.
@@ -258,16 +247,16 @@ curl --fail http://127.0.0.1:8787/api/health
 docker compose logs --tail=50 artex
 ```
 
-Keep the original deployment directory and Compose project name so `./data`, `./skills`, and the PostgreSQL volume remain attached. After migration, ARTEX checks `RuoJi6/ARTEX` for online updates.
+Keep the original deployment directory and Compose project name so `./data`, `./skills`, and the PostgreSQL volume remain attached. After migration, ARTEX checks `zou-haisheng/ARTEX` for online updates.
 
 For an initial binary-only migration of an existing ARM64 container (e.g. `artex-artex-1`), verify the downloaded zip against `SHA256SUMS`, back up `/app/artex`, and replace it:
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS
-unzip artex-0.3.17-linux-arm64.zip
+unzip artex-0.3.35-linux-arm64.zip
 sudo docker stop artex-artex-1
 sudo docker cp artex-artex-1:/app/artex ./artex-before-migration
-sudo docker cp ./artex-0.3.17-linux-arm64/artex artex-artex-1:/app/artex
+sudo docker cp ./artex-0.3.35-linux-arm64/artex artex-artex-1:/app/artex
 sudo docker start artex-artex-1
 curl --fail http://127.0.0.1:8787/api/health
 ```
@@ -286,7 +275,7 @@ Before every upgrade, the script automatically creates a rollback snapshot under
 - **Upgrade Docker deployment**:
   ```bash
   ./update.sh --upgrade                  # Upgrade to latest images
-  ./update.sh --upgrade --tag v0.3.33    # Upgrade to a specific version
+  ./update.sh --upgrade --tag v0.3.35    # Upgrade to a specific version
   ```
   Preserves `pgdata`, `./data`, and `./skills`, populates `ARTEX_HOST_DATA_DIR` / `ARTEX_GATEWAY_TOKEN` in `.env`, and safely adjusts non-root write permissions on `./data/tasks`, `./data/sessions`, and `./data/ephemeral` (skipping symlinks). Automatically rolls back to the pre-upgrade snapshot if the health check fails.
 - **Roll back to a snapshot**:
@@ -304,13 +293,13 @@ Before every upgrade, the script automatically creates a rollback snapshot under
 ```bash
 cd ARTEX
 git pull                       # Update compose / scripts (optional)
-docker compose pull && docker pull "${ARTEX_SANDBOX_IMAGE:-ruoji6/artex-sandbox:latest}"
+docker compose pull && docker pull "${ARTEX_SANDBOX_IMAGE:-zou-haisheng/artex-sandbox:latest}"
 docker compose up -d --remove-orphans
 ```
 
 ### Option 4: Prebuilt Binaries (Releases)
 
-Download the new zip from [Releases](https://github.com/RuoJi6/ARTEX/releases), stop the running process, overwrite `artex` and `skills/` (keeping `config.json` and `data/`), and restart:
+Download the new zip from [Releases](https://github.com/zou-haisheng/ARTEX/releases), stop the running process, overwrite `artex` and `skills/` (keeping `config.json` and `data/`), and restart:
 
 ```bash
 cp -r <extracted-dir>/skills ./ && cp <extracted-dir>/artex ./
