@@ -1101,7 +1101,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       : mockTaskFiles(q.get("path") ?? "", seg[3] === "all");
   }
 
-  if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()));
+  if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()), q);
 
   if (seg[0] === "notify") return mockNotifications(m, path, q, b, D.settings);
 
@@ -1295,7 +1295,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── tasks ──
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
-    return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };
+    const all = mockTasks.map(publicMockTask);
+    const statusCounts: Record<string, number> = {};
+    for (const item of all) statusCounts[item.status] = (statusCounts[item.status] ?? 0) + 1;
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const statusFilter = q.get("status") ?? "";
+    const categoryFilter = q.get("category") ?? "";
+    const filtered = all.filter((item) => {
+      if (statusFilter && statusFilter !== "all" && item.status !== statusFilter) return false;
+      if (categoryFilter === "uncategorized" && item.category_id != null) return false;
+      if (
+        categoryFilter &&
+        categoryFilter !== "all" &&
+        categoryFilter !== "uncategorized" &&
+        String(item.category_id) !== categoryFilter
+      )
+        return false;
+      if (!keyword) return true;
+      return (
+        (item.name ?? "").toLowerCase().includes(keyword) ||
+        (item.category_name ?? "").toLowerCase().includes(keyword) ||
+        item.description.toLowerCase().includes(keyword) ||
+        item.goal.toLowerCase().includes(keyword) ||
+        item.id.toLowerCase().includes(keyword)
+      );
+    });
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const pageItems = filtered.slice(start, start + limit);
+    return {
+      tasks: pageItems,
+      active: mockActiveTask,
+      total: filtered.length,
+      all_total: all.length,
+      page,
+      page_size: limit,
+      has_more: start + pageItems.length < filtered.length,
+      status_counts: statusCounts,
+    };
   }
   if (path === "/tasks" && m === "POST") {
     let suffix = 1;
@@ -2037,7 +2075,26 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── companies ──
-  if (path === "/companies" && m === "GET") return structuredClone(mockCompanies);
+  if (path === "/companies" && m === "GET") {
+    const paginated = q.has("page") || q.has("limit") || q.has("size") || q.has("offset") || q.has("q");
+    if (!paginated) return structuredClone(mockCompanies);
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const filtered = keyword
+      ? mockCompanies.filter((company) => company.name.toLowerCase().includes(keyword))
+      : mockCompanies;
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const items = structuredClone(filtered.slice(start, start + limit));
+    return {
+      items,
+      companies: items,
+      total: filtered.length,
+      page,
+      page_size: limit,
+      has_more: start + items.length < filtered.length,
+    };
+  }
   if (path === "/companies" && m === "POST") {
     const name = String(b.name ?? "").trim();
     if (!name) throw new Error("企业名称不能为空");
@@ -2666,15 +2723,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── conversations ──
   if (path === "/conversations" && m === "GET") {
     sortMockConversations();
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const agentKey = (q.get("agent_key") ?? "").trim();
+    const all = mockConversations
+      .filter(
+        (conversation) =>
+          (!agentKey || conversation.agent_key === agentKey) &&
+          (!keyword ||
+            conversation.title.toLowerCase().includes(keyword) ||
+            conversation.agent_key.toLowerCase().includes(keyword) ||
+            String(conversation.id) === keyword),
+      )
+      .map((conversation) => ({
+        ...conversation,
+        running: mockRetests.some(
+          (item) => item.conversation_id === conversation.id && ["pending", "running"].includes(item.status),
+        ),
+      }));
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const items = structuredClone(all.slice(start, start + limit));
     return {
-      conversations: structuredClone(
-        mockConversations.map((conversation) => ({
-          ...conversation,
-          running: mockRetests.some(
-            (item) => item.conversation_id === conversation.id && ["pending", "running"].includes(item.status),
-          ),
-        })),
-      ),
+      conversations: items,
+      total: all.length,
+      page,
+      page_size: limit,
+      has_more: start + items.length < all.length,
     };
   }
   if (path === "/conversations" && m === "POST") {
@@ -2927,6 +3002,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       daily: [],
     };
 
+  if (path === "/reports/annual" && m === "GET") {
+    const year = Number(q.get("year") || "2026") || 2026;
+    return buildMockAnnualReport(year);
+  }
+  if (path === "/reports/annual/seen" && m === "POST") {
+    const year = Number(b.year || 2026) || 2026;
+    mockAnnualSeenYears.add(year);
+    return { ok: true, year, seen: true };
+  }
+
   // ── 旁路提问(/btw)：demo 无旁路会话 ──
   // 必须显式命中：路径以 s 结尾会被下面的读兜底判成集合返回 []，items 就成了 undefined。
   if (seg.at(-1) === "side-questions") {
@@ -2974,4 +3059,164 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     : {};
 }
 
+
+const mockAnnualSeenYears = new Set<number>([2026]);
+
+function buildMockAnnualReport(year: number) {
+  const daily: Array<{ date: string; count: number }> = [];
+  for (let month = 1; month <= 12; month++) {
+    const daysInMonth = new Date(year, month, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      const seed = (month * 37 + day * 13) % 11;
+      if (seed >= 4 || (month === 10 && day <= 19)) {
+        const mm = String(month).padStart(2, "0");
+        const dd = String(day).padStart(2, "0");
+        daily.push({ date: `${year}-${mm}-${dd}`, count: month === 10 ? (seed % 6) + 3 : (seed % 5) + 1 });
+      }
+    }
+  }
+  const monthlyCounts = [6, 9, 11, 8, 12, 7, 10, 14, 15, 21, 9, 6];
+  return {
+    year,
+    generated_at: new Date().toISOString(),
+    window_start: `${year}-01-01T00:00:00+08:00`,
+    window_end: new Date().toISOString(),
+    timezone: "UTC+08:00",
+    has_data: true,
+    seen: mockAnnualSeenYears.has(year),
+    persona_code: "critical_slayer",
+    rank_tier: "elite_class",
+    findings: {
+      total: 128,
+      critical: 9,
+      high: 34,
+      medium: 52,
+      low: 27,
+      info: 6,
+      confirmed: 61,
+      fixed: 48,
+      retests_total: 46,
+      retests_fixed: 38,
+      retests_reproduced: 6,
+      top_vuln_classes: [
+        { name: "SQLi", count: 44 },
+        { name: "Auth Bypass", count: 31 },
+        { name: "SSRF", count: 22 },
+        { name: "IDOR", count: 19 },
+        { name: "XSS", count: 12 },
+      ],
+      first_finding_at: `${year}-01-08`,
+      peak_day: `${year}-10-14`,
+      peak_day_count: 6,
+      peak_month: 10,
+      peak_month_count: 21,
+    },
+    tasks: {
+      total: 214,
+      completed: 196,
+      active_run_seconds: 1248 * 3600,
+      exploration_nodes: 18640,
+      schedules_total: 18,
+      scheduled_tasks: 312,
+      companies_total: 24,
+    },
+    assets: {
+      total: 4892,
+      by_type: [
+        { name: "endpoint", count: 2140 },
+        { name: "subdomain", count: 1380 },
+        { name: "service", count: 842 },
+        { name: "ip", count: 390 },
+        { name: "root_domain", count: 140 },
+      ],
+    },
+    conversations: {
+      total: 642,
+      turns: 5890,
+      main_sessions: 318,
+      side_questions: 184,
+      top_agents: [
+        { name: "worker", count: 312 },
+        { name: "planner", count: 174 },
+        { name: "mainagent", count: 156 },
+      ],
+    },
+    arsenal: {
+      tool_calls_total: 42310,
+      top_tools: [
+        { name: "bash", count: 15840 },
+        { name: "http_request", count: 11290 },
+        { name: "browser", count: 6410 },
+        { name: "read_file", count: 4920 },
+        { name: "search", count: 3850 },
+      ],
+      skill_calls_total: 1920,
+      top_skills: [
+        { name: "web-recon", count: 520 },
+        { name: "auth-audit", count: 430 },
+        { name: "sqli-verify", count: 380 },
+        { name: "api-fuzz", count: 310 },
+        { name: "ssrf-probe", count: 280 },
+      ],
+      llm_calls: 28940,
+      input_tokens: 612_000_000,
+      output_tokens: 184_000_000,
+      cache_read: 974_000_000,
+      cache_write: 70_000_000,
+      total_tokens: 1_840_000_000,
+      cache_hit_rate: 61.4,
+      top_models: [
+        {
+          model: "claude-sonnet-4",
+          calls: 16200,
+          input_tokens: 340_000_000,
+          output_tokens: 102_000_000,
+          cache_read: 580_000_000,
+          cache_write: 42_000_000,
+          total_tokens: 1_064_000_000,
+        },
+        {
+          model: "gpt-5",
+          calls: 8900,
+          input_tokens: 198_000_000,
+          output_tokens: 58_000_000,
+          cache_read: 290_000_000,
+          cache_write: 20_000_000,
+          total_tokens: 566_000_000,
+        },
+      ],
+    },
+    traffic: {
+      available: true,
+      http_exchanges: 1_120_400,
+      net_flows: 248_600,
+      dns_queries: 112_900,
+      total_records: 1_481_900,
+    },
+    rhythm: {
+      active_days: daily.length,
+      longest_streak: 19,
+      streak_start: `${year}-10-01`,
+      streak_end: `${year}-10-19`,
+      best_month: 10,
+      best_month_activity: 142,
+      best_weekday: 4,
+      best_weekday_count: 218,
+      peak_hour: 22,
+      first_activity_date: daily[0]?.date ?? `${year}-01-03`,
+      monthly: monthlyCounts.map((f, idx) => ({
+        month: idx + 1,
+        findings: f,
+        tasks: Math.round(f * 1.6),
+        conversations: Math.round(f * 4.8),
+        total: f + Math.round(f * 1.6) + Math.round(f * 4.8),
+      })),
+      hourly: Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        count: hour >= 20 || hour <= 1 ? 42 + (hour % 5) * 9 : 14 + (hour % 7) * 5,
+      })),
+      daily_heatmap: daily,
+    },
+  };
+}
 export { mockTaskFileURL } from "./task-files";

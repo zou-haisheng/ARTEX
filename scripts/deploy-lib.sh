@@ -368,6 +368,23 @@ ensure_sandbox_subnet(){
   fi
 }
 
+# 判断版本标签是否早于 v0.3.36（内置认证 docker-proxy 引入于 v0.3.36）。
+tag_predates_builtin_docker_proxy(){
+  local raw="${1#v}" major minor patch
+  case "$raw" in
+    ""|latest|main|dev|edge) return 1 ;;
+  esac
+  printf '%s' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || return 1
+  IFS=. read -r major minor patch <<EOF
+$raw
+EOF
+  [ "$major" -lt 0 ] && return 0
+  [ "$major" -gt 0 ] && return 1
+  [ "$minor" -lt 3 ] && return 0
+  [ "$minor" -gt 3 ] && return 1
+  [ "$patch" -lt 36 ]
+}
+
 prepare_env_for_docker(){
   local tag="${1:-}" file="${2:-.env}"
   init_base_env "$file"
@@ -403,9 +420,24 @@ prepare_env_for_docker(){
     ok_l "已自动生成 ARTEX_GATEWAY_TOKEN" "Auto-generated ARTEX_GATEWAY_TOKEN"
   fi
 
+  local cur_docker_tok
+  cur_docker_tok="$(env_get ARTEX_DOCKER_PROXY_TOKEN "$file")"
+  if [ -z "$cur_docker_tok" ]; then
+    env_set ARTEX_DOCKER_PROXY_TOKEN "$(rand 32)" "$file"
+    ok_l "已自动生成 ARTEX_DOCKER_PROXY_TOKEN" "Auto-generated ARTEX_DOCKER_PROXY_TOKEN"
+  fi
+
+  local compose_uses_builtin_proxy=0
+  if [ -f "$COMPOSE_FILE" ] && grep -Eq 'docker-proxy' "$COMPOSE_FILE" 2>/dev/null; then
+    compose_uses_builtin_proxy=1
+  fi
   if [ -n "$tag" ]; then
     local norm
     norm="$(normalize_tag "$tag")"
+    if [ "$compose_uses_builtin_proxy" -eq 1 ] && tag_predates_builtin_docker_proxy "$norm"; then
+      warn_l "所选标签 ${norm} 早于 v0.3.36，镜像不含内置 docker-proxy 子命令，可能导致沙箱代理容器无法启动。" \
+             "Requested tag ${norm} predates v0.3.36 (lacks built-in docker-proxy subcommand); docker-socket-proxy may fail to start."
+    fi
     env_set ARTEX_TAG "$norm" "$file"
     ok_l "已将 ARTEX_TAG 设为 ${norm}" "Set ARTEX_TAG=${norm}"
   else
@@ -414,6 +446,13 @@ prepare_env_for_docker(){
     case "$cur_tag" in
       ""|standalone|*-standalone)
         env_set ARTEX_TAG "$(normalize_tag "$cur_tag")" "$file"
+        ;;
+      *)
+        if [ "$compose_uses_builtin_proxy" -eq 1 ] && tag_predates_builtin_docker_proxy "$cur_tag"; then
+          env_set ARTEX_TAG "latest" "$file"
+          warn_l "检测到 .env 仍固定旧版本标签 ${cur_tag}（不含内置认证 docker-proxy），已自动切换 ARTEX_TAG=latest 以完成沙箱代理升级。" \
+                 "Detected stale pinned ARTEX_TAG=${cur_tag} in .env (lacks built-in hardened docker-proxy); automatically switched ARTEX_TAG=latest."
+        fi
         ;;
     esac
   fi
@@ -480,6 +519,27 @@ validate_sandbox_compose(){
       "$file" "$file" "$tag_hint" "$file" >&2
     die_l "已中止升级，避免误用旧版编排文件。" "Aborted to prevent running with an outdated compose file."
   fi
+  if grep -Eq 'tecnativa/docker-socket-proxy' "$file" \
+    || ! grep -Eq 'ARTEX_DOCKER_PROXY_TOKEN' "$file"; then
+    warn_l "检测到当前 ${file} 仍使用旧版无认证 docker-socket-proxy 配置，请先同步最新 ${file} 后再升级。" \
+           "Detected outdated ${file} using unauthenticated docker-socket-proxy; sync the latest ${file} before upgrading."
+    warn_l "请先更新 ${file} 再重试（git 部署请先执行 git pull --ff-only；非 git 部署可执行）：" \
+           "Update ${file} first and retry (run 'git pull --ff-only' for git clones, or for non-git deployments run):"
+    printf '  cp %s %s.bak && curl -fsSL https://raw.githubusercontent.com/RuoJi6/ARTEX/%s/docker-compose.yml -o %s\n' \
+      "$file" "$file" "$tag_hint" "$file" >&2
+    die_l "已中止升级，避免沿用不安全的 Docker 代理配置。" "Aborted to avoid running with an unhardened Docker proxy configuration."
+  fi
+  if awk '
+    /^  docker-socket-proxy:[[:space:]]*$/ { in_dsp=1; next }
+    in_dsp && (/^  [a-zA-Z0-9_-]+:[[:space:]]*$/ || /^[a-zA-Z0-9_-]+:[[:space:]]*$/) { in_dsp=0 }
+    in_dsp && /^[[:space:]]+ports:[[:space:]]*$/ { bad=1 }
+    in_dsp && /^[[:space:]]*-[[:space:]]*artex-sandbox[[:space:]]*$/ { bad=1 }
+    in_dsp && /^[[:space:]]+artex-sandbox:[[:space:]]*$/ { bad=1 }
+    END { exit(bad ? 0 : 1) }
+  ' "$file"; then
+    die_l "安全校验失败：${file} 中 docker-socket-proxy 不得公布宿主机端口（ports）或加入 artex-sandbox 网络。" \
+          "Security check failed: docker-socket-proxy in ${file} must not publish host ports or join artex-sandbox."
+  fi
 }
 
 # ── 运行态管理：停止沙箱容器、透明网关与清理宿主机规则 ──────────────────
@@ -516,18 +576,76 @@ stop_sandbox_runtime(){
   fi
 }
 
+# 应用宿主机沙箱防火墙规则：阻断 artex-sandbox 到 artex-internal（含 docker-socket-proxy:2375）、
+# :8787 管理口和云元数据地址的直连。安装、升级、回滚后均自动调用。
+apply_sandbox_firewall(){
+  local file="${1:-.env}"
+  [ "${ARTEX_SKIP_FIREWALL:-0}" = "1" ] && return 0
+  [ "$(uname -s)" = "Linux" ] || return 0
+  [ -f scripts/artex-sandbox-firewall.sh ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+
+  local sbx_net sbx_sub sbx_trans
+  sbx_net="$(env_get ARTEX_SANDBOX_NETWORK "$file")"; [ -n "$sbx_net" ] || sbx_net="artex-sandbox"
+  sbx_sub="$(env_get ARTEX_SANDBOX_SUBNET "$file")"
+  sbx_trans="$(env_get ARTEX_SANDBOX_TRANSPARENT "$file")"; [ -n "$sbx_trans" ] || sbx_trans="true"
+
+  local fw_cmd=(env "ARTEX_SANDBOX_NETWORK=${sbx_net}" "ARTEX_SANDBOX_TRANSPARENT=${sbx_trans}")
+  [ -n "$sbx_sub" ] && fw_cmd+=("ARTEX_SANDBOX_SUBNET=${sbx_sub}")
+  fw_cmd+=(sh ./scripts/artex-sandbox-firewall.sh)
+
+  info_l "应用沙箱到内部网络的宿主机防火墙隔离规则…" "Applying host firewall isolation rules between sandbox and internal networks..."
+  if [ "$(id -u)" -eq 0 ]; then
+    if "${fw_cmd[@]}"; then
+      ok_l "沙箱防火墙隔离规则已应用" "Sandbox firewall isolation rules applied"
+      return 0
+    fi
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    if sudo "${fw_cmd[@]}"; then
+      ok_l "沙箱防火墙隔离规则已应用" "Sandbox firewall isolation rules applied"
+      return 0
+    fi
+  elif command -v sudo >/dev/null 2>&1 && [ "${ARTEX_NONINTERACTIVE:-0}" != "1" ] && [ -t 0 ]; then
+    if sudo "${fw_cmd[@]}"; then
+      ok_l "沙箱防火墙隔离规则已应用" "Sandbox firewall isolation rules applied"
+      return 0
+    fi
+  else
+    warn_l "当前非 root 且无免密 sudo，无法自动写入宿主机防火墙；请手动执行：sudo ARTEX_SANDBOX_TRANSPARENT=${sbx_trans} ./scripts/artex-sandbox-firewall.sh" \
+           "Not root and passwordless sudo unavailable; apply host firewall manually: sudo ARTEX_SANDBOX_TRANSPARENT=${sbx_trans} ./scripts/artex-sandbox-firewall.sh"
+    return 0
+  fi
+  warn_l "应用沙箱防火墙规则失败，请手动执行：sudo ARTEX_SANDBOX_TRANSPARENT=${sbx_trans} ./scripts/artex-sandbox-firewall.sh" \
+         "Failed to apply sandbox firewall rules; run manually: sudo ARTEX_SANDBOX_TRANSPARENT=${sbx_trans} ./scripts/artex-sandbox-firewall.sh"
+}
+
 # ── 服务健康检查 ─────────────────────────────────────────────────────────
 wait_for_health(){
   local compose_file="$1" timeout_s="${2:-$HEALTH_CHECK_TIMEOUT}" url="${3:-$HEALTH_CHECK_URL}"
-  local elapsed=0 cid="" state=""
+  local start_ts now_ts elapsed=0 cid="" state=""
   if [ "${ARTEX_SKIP_HEALTH:-0}" = "1" ]; then
     return 0
   fi
+  start_ts="$(date +%s)"
   info_l "等待服务就绪（${url}，超时 ${timeout_s}s）…" "Waiting for service readiness (${url}, timeout ${timeout_s}s)..."
+  local http_code=""
   while [ "$elapsed" -lt "$timeout_s" ]; do
-    if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
-      ok_l "健康检查通过：${url}" "Health check passed: ${url}"
-      return 0
+    # 强制 --noproxy '*'：宿主机常配 http_proxy/all_proxy，若不绕过代理，
+    # 探测 127.0.0.1:8787 会被发到远端代理超时并误触发自动回滚。
+    # 开启 HTTP Basic Auth 时 /api/health 返回 401（进程已正常监听），视为健康；
+    # 403/5xx/000 仍视为未就绪，避免掩盖沙箱来源误判或服务端故障。
+    if command -v curl >/dev/null 2>&1; then
+      http_code="$(curl --noproxy '*' -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+      case "$http_code" in
+        2??)
+          ok_l "健康检查通过：${url}" "Health check passed: ${url}"
+          return 0
+          ;;
+        401)
+          ok_l "健康检查通过（已启用认证，HTTP 401）：${url}" "Health check passed (authentication enabled, HTTP 401): ${url}"
+          return 0
+          ;;
+      esac
     fi
     cid="$(find_service_cid artex "$compose_file")"
     if [ -n "$cid" ]; then
@@ -537,8 +655,12 @@ wait_for_health(){
         return 1
       fi
     fi
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+    [ "$elapsed" -lt "$timeout_s" ] || break
     sleep 2
-    elapsed=$((elapsed + 2))
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
   done
   warn_l "等待 ${url} 就绪超时（${timeout_s}s）" "Timed out waiting for ${url} (${timeout_s}s)"
   return 1
@@ -586,8 +708,24 @@ create_deploy_snapshot(){
   mkdir -p "$snap_dir"
 
   [ -f .env ] && cp .env "${snap_dir}/dot.env"
-  [ -f "$COMPOSE_FILE" ] && cp "$COMPOSE_FILE" "${snap_dir}/docker-compose.yml"
-
+  local snap_compose_src="$COMPOSE_FILE"
+  # 非 git 升级命令会先备份旧 compose 到 docker-compose.yml.bak 再下载新版 compose；
+  # 若当前运行的 docker-socket-proxy 仍是旧版 tecnativa 镜像，但工作区 compose 已切到
+  # 内置 docker-proxy，快照必须保留 .bak 中的旧 compose，否则回滚到旧版 artex 镜像会因无
+  # docker-proxy 子命令而启动崩溃。
+  if [ -f "${COMPOSE_FILE}.bak" ] && [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1; then
+    local dsp_cid="" dsp_img=""
+    dsp_cid="$(find_service_cid docker-socket-proxy "$COMPOSE_FILE")"
+    if [ -n "$dsp_cid" ]; then
+      dsp_img="$(docker inspect --format '{{.Config.Image}}' "$dsp_cid" 2>/dev/null || true)"
+    fi
+    if printf '%s' "$dsp_img" | grep -qi 'tecnativa/docker-socket-proxy' \
+       && grep -q 'docker-proxy' "$COMPOSE_FILE" \
+       && grep -qi 'tecnativa/docker-socket-proxy' "${COMPOSE_FILE}.bak"; then
+      snap_compose_src="${COMPOSE_FILE}.bak"
+    fi
+  fi
+  [ -f "$snap_compose_src" ] && cp "$snap_compose_src" "${snap_dir}/docker-compose.yml"
   if command -v docker >/dev/null 2>&1; then
     artex_cid="$(find_service_cid artex)"
     if [ -n "$artex_cid" ]; then
@@ -815,6 +953,9 @@ rollback_to_snapshot(){
   fi
 
   env_set ARTEX_SANDBOX_MODE "docker" .env
+  if [ -f "$COMPOSE_FILE" ] && grep -Eq 'ARTEX_DOCKER_PROXY_TOKEN' "$COMPOSE_FILE"; then
+    env_ensure ARTEX_DOCKER_PROXY_TOKEN "$(rand 32)" .env
+  fi
   restore_snapshot_images "$meta"
 
   if [ "$restore_db" = "1" ]; then
@@ -827,6 +968,7 @@ rollback_to_snapshot(){
   docker compose -f "$COMPOSE_FILE" up -d --remove-orphans --no-build
 
   if wait_for_health "$COMPOSE_FILE"; then
+    apply_sandbox_firewall .env
     ok_l "回滚完成 → http://localhost:8787" "Rollback complete -> http://localhost:8787"
   else
     die_l "回滚后健康检查未通过，请执行 docker compose -f ${COMPOSE_FILE} logs --tail=80 artex 排查" \
@@ -835,28 +977,338 @@ rollback_to_snapshot(){
 }
 
 # ── 拉取并启动服务 ───────────────────────────────────────────────────────
+# 获取本机 Docker daemon 的目标平台（如 linux/amd64、linux/arm64）。
+docker_target_platform(){
+  local plat arch
+  plat="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null || true)"
+  case "$plat" in
+    ""|"/"|*"<no value>"*) ;;
+    */*) printf '%s\n' "$plat"; return 0 ;;
+  esac
+  arch="$(uname -m 2>/dev/null || true)"
+  case "$arch" in
+    x86_64|amd64)  printf 'linux/amd64\n' ;;
+    aarch64|arm64) printf 'linux/arm64\n' ;;
+    armv7l)        printf 'linux/arm/v7\n' ;;
+    *)             printf 'linux/%s\n' "$arch" ;;
+  esac
+}
+
+# 列出本次部署涉及的全部镜像（compose 服务镜像 + 沙箱镜像），保持顺序去重。
+resolve_deploy_images(){
+  local compose_file="${1:-$COMPOSE_FILE}" env_file="${2:-.env}"
+  local imgs="" sbx_img pg_img artex_img gw_img artex_tag
+  if [ -f "$compose_file" ] && command -v docker >/dev/null 2>&1; then
+    imgs="$(docker compose -f "$compose_file" config --images 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+  fi
+  if [ -z "$imgs" ]; then
+    artex_img="$(env_get ARTEX_IMAGE "$env_file")"; [ -n "$artex_img" ] || artex_img="ruoji6/artex"
+    gw_img="$(env_get ARTEX_GATEWAY_IMAGE "$env_file")"; [ -n "$gw_img" ] || gw_img="ruoji6/artex-gateway"
+    artex_tag="$(env_get ARTEX_TAG "$env_file")"; [ -n "$artex_tag" ] || artex_tag="latest"
+    pg_img=""
+    if [ -f "$compose_file" ]; then
+      pg_img="$(awk '
+        /^services:[[:space:]]*$/ { in_s=1; next }
+        in_s && /^[^[:space:]]/ { in_s=0 }
+        in_s && /^  postgres:[[:space:]]*$/ { in_pg=1; next }
+        in_pg && /^  [^[:space:]]/ { in_pg=0 }
+        in_pg && /^[[:space:]]+image:[[:space:]]*/ {
+          sub(/^[[:space:]]+image:[[:space:]]*/, "")
+          gsub(/["'\''[:space:]]/, "")
+          print; exit
+        }
+      ' "$compose_file" 2>/dev/null || true)"
+    fi
+    [ -n "$pg_img" ] || pg_img="postgres:16-alpine"
+    imgs="$(printf '%s\n%s:%s\n%s:%s\n' "$pg_img" "$artex_img" "$artex_tag" "$gw_img" "$artex_tag")"
+  fi
+  sbx_img="$(env_get ARTEX_SANDBOX_IMAGE "$env_file")"
+  [ -n "$sbx_img" ] || sbx_img="ruoji6/artex-sandbox:latest"
+  printf '%s\n%s\n' "$imgs" "$sbx_img" | awk 'NF && !seen[$0]++'
+}
+
+# 返回本机镜像的 RepoDigests 中的 sha256:... 摘要（每行一个）。
+# 本机不存在该镜像时返回非零。
+local_image_repo_digests(){
+  local img="$1" raw
+  raw="$(docker image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$img" 2>/dev/null)" || return 1
+  printf '%s\n' "$raw" | awk -F'@' 'NF>=2 && $2 ~ /^sha256:[0-9a-fA-F]+$/ { print tolower($2) }' | awk '!seen[$0]++'
+}
+
+# 查询远端镜像清单摘要（不拉取镜像层）。
+# 输出形如：
+#   manifest:sha256:...   （顶层清单列表/OCI Index 摘要，或匹配本机平台的清单摘要）
+#   config:sha256:...     （manifest inspect -v 回退时的配置摘要）
+# 查不到时返回非零，调用方将保守回退为执行 docker pull。
+remote_image_digests(){
+  local img="$1" platform out parsed
+  platform="$(docker_target_platform)"
+
+  # 优先使用 docker buildx imagetools inspect（非实验特性，直接返回顶层 Index/Manifest Digest 及分平台摘要）。
+  if out="$(docker buildx imagetools inspect "$img" 2>/dev/null)" && [ -n "$out" ]; then
+    parsed="$(printf '%s\n' "$out" | awk -v target="$platform" '
+      /^Digest:[[:space:]]*sha256:[0-9a-fA-F]+/ {
+        print "manifest:" tolower($2)
+        next
+      }
+      /^[[:space:]]*$/ {
+        cur = ""
+        next
+      }
+      /^[[:space:]]+Name:[[:space:]]*.*@sha256:[0-9a-fA-F]+/ {
+        cur = $0
+        sub(/^.*@/, "", cur)
+        sub(/[[:space:]].*$/, "", cur)
+        cur = tolower(cur)
+        next
+      }
+      /^[[:space:]]+Platform:[[:space:]]*/ && cur != "" {
+        p = $2
+        if (p == target || (target == "linux/arm64" && p == "linux/arm64/v8")) {
+          print "manifest:" cur
+        }
+        cur = ""
+        next
+      }
+    ' | awk '!seen[$0]++')"
+    if [ -n "$parsed" ]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+
+  # 回退：未安装 buildx 插件时尝试 docker manifest inspect -v。
+  if out="$(DOCKER_CLI_EXPERIMENTAL=enabled docker manifest inspect -v "$img" 2>/dev/null)" && [ -n "$out" ]; then
+    parsed="$(printf '%s\n' "$out" | awk -v target="$platform" '
+      function emit() {
+        if (desc == "" && cfg == "") return
+        if ((os == "" && arch == "") || (os "/" arch) == target) {
+          if (desc != "") print "manifest:" tolower(desc)
+          if (cfg != "")  print "config:" tolower(cfg)
+        }
+      }
+      /"Ref":[[:space:]]*"/ {
+        emit()
+        desc=""; cfg=""; os=""; arch=""; sec=""
+        next
+      }
+      /"Descriptor":[[:space:]]*\{/ { sec="desc"; next }
+      /"platform":[[:space:]]*\{/   { sec="plat"; next }
+      /"config":[[:space:]]*\{/     { sec="cfg";  next }
+      /"layers":[[:space:]]*\[/     { sec="other"; next }
+      /"digest":[[:space:]]*"sha256:[0-9a-fA-F]+"/ {
+        val = $0
+        sub(/^.*"digest":[[:space:]]*"/, "", val)
+        sub(/".*$/, "", val)
+        if (sec == "desc" && desc == "") desc = val
+        else if (sec == "cfg" && cfg == "") cfg = val
+        next
+      }
+      sec == "plat" && /"os":[[:space:]]*"/ {
+        val = $0; sub(/^.*"os":[[:space:]]*"/, "", val); sub(/".*$/, "", val); os = val; next
+      }
+      sec == "plat" && /"architecture":[[:space:]]*"/ {
+        val = $0; sub(/^.*"architecture":[[:space:]]*"/, "", val); sub(/".*$/, "", val); arch = val; next
+      }
+      END { emit() }
+    ' | awk '!seen[$0]++')"
+    if [ -n "$parsed" ]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# 判断本机镜像与远端清单摘要是否一致：一致返回 0（可跳过拉取），否则返回 1。
+image_is_up_to_date(){
+  local img="$1" local_digests local_id remote_entries entry kind val
+  local_digests="$(local_image_repo_digests "$img")" || return 1
+  [ -n "$local_digests" ] || return 1
+  local_id="$(docker image inspect --format '{{.Id}}' "$img" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
+  remote_entries="$(remote_image_digests "$img")" || return 1
+  [ -n "$remote_entries" ] || return 1
+
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    kind="${entry%%:*}"
+    val="${entry#*:}"
+    case "$kind" in
+      manifest)
+        if printf '%s\n' "$local_digests" | grep -Fqx "$val"; then
+          return 0
+        fi
+        ;;
+      config)
+        if [ -n "$local_id" ] && [ "$local_id" = "$val" ]; then
+          return 0
+        fi
+        ;;
+    esac
+  done <<EOF
+$remote_entries
+EOF
+  return 1
+}
+
+pull_image_if_changed(){
+  local img="$1"
+  if image_is_up_to_date "$img"; then
+    info_l "镜像摘要未变，跳过拉取：${img}" "Image digest unchanged; skipping pull: ${img}"
+    return 0
+  fi
+  info_l "拉取镜像：${img} …" "Pulling image: ${img}..."
+  docker pull "$img"
+}
+
 pull_docker_images(){
-  local sbx_img
+  local images img
   if [ "${ARTEX_SKIP_PULL:-0}" = "1" ]; then
     info_l "已跳过镜像拉取（ARTEX_SKIP_PULL=1）" "Skipped image pull (ARTEX_SKIP_PULL=1)"
     return 0
   fi
-  info_l "拉取镜像（artex / artex-gateway / docker-socket-proxy / postgres）…" \
-         "Pulling images (artex / artex-gateway / docker-socket-proxy / postgres)..."
-  docker compose -f "$COMPOSE_FILE" pull
-  sbx_img="$(env_get ARTEX_SANDBOX_IMAGE .env)"
-  [ -n "$sbx_img" ] || sbx_img="ruoji6/artex-sandbox:latest"
-  info_l "拉取沙箱执行镜像（${sbx_img}）…" "Pulling sandbox worker image (${sbx_img})..."
-  docker pull "$sbx_img"
+  images="$(resolve_deploy_images "$COMPOSE_FILE" .env)"
+  while IFS= read -r img; do
+    [ -n "$img" ] || continue
+    pull_image_if_changed "$img"
+  done <<EOF
+$images
+EOF
+}
+
+# 检查内部网络（artex-internal）与核心服务容器网络挂载是否一致：
+#   - 任意核心服务（postgres / docker-socket-proxy / artex）仍挂在旧版 *_artex-internal 或 *-artex-internal 网络
+#   - 任意核心服务缺少固定名称 artex-internal 网络
+#   - docker-socket-proxy 未运行或在 artex-internal 上缺少 docker-socket-proxy DNS 别名
+# 任一条件命中时返回 0，提示 compose 使用 --force-recreate 重建容器（数据卷保持不变）。
+needs_internal_network_recreate(){
+  local file="${1:-$COMPOSE_FILE}" svc cid nets status aliases
+  command -v docker >/dev/null 2>&1 || return 1
+  grep -Eq '^[[:space:]]*name:[[:space:]]*artex-internal[[:space:]]*$' "$file" 2>/dev/null || return 1
+  for svc in postgres docker-socket-proxy artex; do
+    cid="$(find_service_cid "$svc" "$file")"
+    [ -n "$cid" ] || continue
+    nets="$(docker inspect --format '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null || true)"
+    [ -n "$nets" ] || continue
+    case " $nets " in
+      *"_artex-internal "*|*"-artex-internal "*) return 0 ;;
+    esac
+    case " $nets " in
+      *" artex-internal "*) ;;
+      *) return 0 ;;
+    esac
+    if [ "$svc" = "docker-socket-proxy" ]; then
+      status="$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || true)"
+      if [ -n "$status" ] && [ "$status" != "running" ]; then
+        return 0
+      fi
+      aliases="$(docker inspect --format '{{with index .NetworkSettings.Networks "artex-internal"}}{{range .Aliases}}{{.}} {{end}}{{end}}' "$cid" 2>/dev/null || true)"
+      if [ -n "$aliases" ]; then
+        case " $aliases " in
+          *" docker-socket-proxy "*) ;;
+          *) return 0 ;;
+        esac
+      fi
+    fi
+  done
+  return 1
+}
+
+# 校验 artex 容器在 artex-internal 上能够解析并鉴权访问 docker-socket-proxy:2375。
+verify_sandbox_proxy_network(){
+  local file="${1:-$COMPOSE_FILE}" artex_cid dsp_cid dsp_status dsp_nets artex_nets tok code
+  [ "${ARTEX_SKIP_HEALTH:-0}" = "1" ] && return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  grep -Eq '^[[:space:]]*docker-socket-proxy:[[:space:]]*$' "$file" 2>/dev/null || return 0
+
+  artex_cid="$(find_service_cid artex "$file")"
+  dsp_cid="$(find_service_cid docker-socket-proxy "$file")"
+  if [ -z "$artex_cid" ] || [ -z "$dsp_cid" ]; then
+    warn_l "未找到运行中的 artex 或 docker-socket-proxy 容器" "Missing running artex or docker-socket-proxy container"
+    return 1
+  fi
+  dsp_status="$(docker inspect --format '{{.State.Status}}' "$dsp_cid" 2>/dev/null || true)"
+  if [ -n "$dsp_status" ] && [ "$dsp_status" != "running" ]; then
+    warn_l "docker-socket-proxy 容器未运行（state=${dsp_status}）" "docker-socket-proxy container is not running (state=${dsp_status})"
+    return 1
+  fi
+  if grep -Eq '^[[:space:]]*name:[[:space:]]*artex-internal[[:space:]]*$' "$file" 2>/dev/null; then
+    dsp_nets="$(docker inspect --format '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}' "$dsp_cid" 2>/dev/null || true)"
+    artex_nets="$(docker inspect --format '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}' "$artex_cid" 2>/dev/null || true)"
+    if [ -n "$dsp_nets" ]; then
+      case " $dsp_nets " in
+        *" artex-internal "*) ;;
+        *)
+          warn_l "docker-socket-proxy 未接入 artex-internal 网络（当前：${dsp_nets}）" "docker-socket-proxy is not attached to artex-internal (current: ${dsp_nets})"
+          return 1
+          ;;
+      esac
+    fi
+    if [ -n "$artex_nets" ]; then
+      case " $artex_nets " in
+        *" artex-internal "*) ;;
+        *)
+          warn_l "artex 未接入 artex-internal 网络（当前：${artex_nets}）" "artex is not attached to artex-internal (current: ${artex_nets})"
+          return 1
+          ;;
+      esac
+    fi
+  fi
+
+  tok="$(env_get ARTEX_DOCKER_PROXY_TOKEN .env)"
+  local curl_args=(--noproxy '*' -sS --max-time 3 -o /dev/null -w '%{http_code}')
+  if [ -n "$tok" ]; then
+    curl_args+=(-H "X-Artex-Docker-Token: ${tok}")
+  fi
+  code="$(docker exec "$artex_cid" curl "${curl_args[@]}" http://docker-socket-proxy:2375/_ping 2>/dev/null || true)"
+  if [ "$code" != "200" ]; then
+    warn_l "artex 无法解析或连接 docker-socket-proxy:2375（HTTP ${code:-000}）" \
+           "artex cannot resolve or reach docker-socket-proxy:2375 (HTTP ${code:-000})"
+    return 1
+  fi
+  ok_l "沙箱代理网络与 DNS 连通性校验通过（docker-socket-proxy:2375）" \
+       "Sandbox proxy DNS & network connectivity verified (docker-socket-proxy:2375)"
+  return 0
+}
+
+# 清理迁移后不再挂载任何容器的旧版 <project>_artex-internal 孤儿网络。
+cleanup_legacy_internal_networks(){
+  local net cnt
+  command -v docker >/dev/null 2>&1 || return 0
+  for net in $(docker network ls --format '{{.Name}}' 2>/dev/null | awk '$0 != "artex-internal" && $0 ~ /[_-]artex-internal$/ {print}'); do
+    cnt="$(docker network inspect -f '{{len .Containers}}' "$net" 2>/dev/null || echo 1)"
+    if [ "$cnt" = "0" ]; then
+      docker network rm "$net" >/dev/null 2>&1 || true
+    fi
+  done
 }
 
 deploy_with_rollback(){
   local snap_id="${1:-}"
 
   pull_docker_images
+  local up_args=(-d --remove-orphans)
+  if needs_internal_network_recreate "$COMPOSE_FILE"; then
+    info_l "检测到内部网络或 docker-socket-proxy 挂载需要迁移到固定网络 artex-internal，重建服务容器以重新挂载网络（数据卷保持不变）…" \
+           "Detected internal network / docker-socket-proxy attachment drift; recreating service containers onto fixed artex-internal (data volumes preserved)..."
+    up_args+=(--force-recreate)
+  fi
   info_l "启动服务（${COMPOSE_FILE}）…" "Starting services (${COMPOSE_FILE})..."
-  if ! docker compose -f "$COMPOSE_FILE" up -d --remove-orphans || ! wait_for_health "$COMPOSE_FILE"; then
-    warn_l "新版本启动或健康检查失败！" "New version failed to start or pass health check!"
+  local ok_deploy=1
+  if ! docker compose -f "$COMPOSE_FILE" up "${up_args[@]}" || ! wait_for_health "$COMPOSE_FILE"; then
+    ok_deploy=0
+  elif ! verify_sandbox_proxy_network "$COMPOSE_FILE"; then
+    warn_l "检测到沙箱代理网络解析异常，尝试强制重建 docker-socket-proxy 与 artex 修复…" \
+           "Detected sandbox proxy DNS/network mismatch; recreating docker-socket-proxy and artex to repair..."
+    if ! docker compose -f "$COMPOSE_FILE" up -d --remove-orphans --force-recreate docker-socket-proxy artex \
+      || ! wait_for_health "$COMPOSE_FILE" \
+      || ! verify_sandbox_proxy_network "$COMPOSE_FILE"; then
+      ok_deploy=0
+    fi
+  fi
+  if [ "$ok_deploy" -ne 1 ]; then
     if [ -n "$snap_id" ] && [ -f "${DEPLOY_SNAP_DIR}/${snap_id}/meta.env" ]; then
       warn_l "正在自动回滚到操作前快照 ${snap_id}…" "Automatically rolling back to pre-upgrade snapshot ${snap_id}..."
       rollback_to_snapshot "$snap_id" 0
@@ -865,4 +1317,6 @@ deploy_with_rollback(){
     die_l "启动失败，请查看日志：docker compose -f ${COMPOSE_FILE} logs --tail=80 artex" \
           "Startup failed; check logs: docker compose -f ${COMPOSE_FILE} logs --tail=80 artex"
   fi
+  cleanup_legacy_internal_networks
+  apply_sandbox_firewall .env
 }

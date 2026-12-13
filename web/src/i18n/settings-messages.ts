@@ -689,12 +689,12 @@ export const settingsMessages = {
   ],
   "settings.confirmUpgradeAction": ["确认升级", "Confirm upgrade"],
   "settings.dockerUpdateWarning": [
-    "注意：Docker 容器内更新仅替换 artex 主控程序，不会同步更新 artex-gateway 与 artex-sandbox 镜像。推荐使用 ./update.sh 完成整套升级。",
-    "Note: In-app Docker updates replace only the artex control-plane binary and do not update artex-gateway or artex-sandbox images. Use ./update.sh for a full upgrade.",
+    "注意：Docker 容器内更新仅替换 artex 主控程序，不会同步更新 docker-socket-proxy、artex-gateway 与 artex-sandbox 及宿主机防火墙规则。推荐使用 ./update.sh 完成整套升级。",
+    "Note: In-app Docker updates replace only the artex control-plane binary and do not update docker-socket-proxy, artex-gateway, artex-sandbox, or host firewall rules. Use ./update.sh for a full upgrade.",
   ],
   "settings.dockerRollbackWarning": [
-    "\n\n注意：Docker 页面回滚仅回退 artex 主控程序，不会回滚 artex-gateway 与 artex-sandbox 镜像。如需整套回滚，请执行 ./update.sh --rollback。",
-    "\n\nNote: In-app Docker rollback reverts only the artex control-plane binary, not artex-gateway or artex-sandbox images. Run ./update.sh --rollback for a full rollback.",
+    "\n\n注意：Docker 页面回滚仅回退 artex 主控程序，不会回滚 docker-socket-proxy、artex-gateway 与 artex-sandbox。如需整套回滚，请执行 ./update.sh --rollback。",
+    "\n\nNote: In-app Docker rollback reverts only the artex control-plane binary, not docker-socket-proxy, artex-gateway, or artex-sandbox. Run ./update.sh --rollback for a full rollback.",
   ],
   "settings.preparing": ["准备中…", "Preparing…"],
   "settings.updateStartFailedPrefix": ["启动更新失败：", "Could not start update: "],
@@ -737,11 +737,68 @@ export const settingsMessages = {
   ],
   "settings.upToDateDetail": ["当前已是最新版本。", "You are using the latest version."],
   "settings.dockerUpdateHelpStart": [
-    "Docker 下页面一键更新/回滚仅作用于 artex 主控程序，不会同步切换 artex-gateway 与 artex-sandbox 镜像；完整升级请执行",
-    "In Docker, in-app update/rollback affects only the artex control-plane binary, not artex-gateway or artex-sandbox images. For a full upgrade, run ",
+    "Docker 下页面一键更新/回滚仅作用于 artex 主控程序，不会同步切换 docker-socket-proxy、artex-gateway 与 artex-sandbox 及宿主机防火墙；完整升级请执行",
+    "In Docker, in-app update/rollback affects only the artex control-plane binary, not docker-socket-proxy, artex-gateway, artex-sandbox, or host firewall rules. For a full upgrade, run ",
   ],
   "settings.dockerUpdateHelpMiddle": ["，整套回滚请执行", ", and for a full rollback run "],
   "settings.dockerUpdateHelpEnd": ["。", "."],
+  "settings.dockerHostUpgradeTitle": [
+    "完整升级（在宿主机部署目录执行）",
+    "Full upgrade (run in host deployment directory)",
+  ],
+  "settings.dockerHostUpgradeBadge": ["推荐", "Recommended"],
+  "settings.dockerHostUpgradeIntro": [
+    "Docker 部署请直接在宿主机部署目录执行下方升级命令，同步更新 artex、docker-socket-proxy、artex-gateway、artex-sandbox 与宿主机防火墙；请勿通过 docker exec 进到正在运行的容器内执行。",
+    "For Docker deployments, run the command below on your Docker host in the deployment directory to update artex, docker-socket-proxy, artex-gateway, artex-sandbox, and host firewall rules together. Do not run it inside a running container via docker exec.",
+  ],
+  "settings.dockerHostDeployDirLabel": ["运行目录（宿主机）", "Run directory (host)"],
+  "settings.dockerHostDeployDirGeneric": [
+    "包含 update.sh 和 docker-compose.yml 的宿主机部署目录",
+    "Your host deployment directory containing update.sh and docker-compose.yml",
+  ],
+  "settings.dockerHostCommandLabel": ["宿主机升级命令", "Host upgrade command"],
+  "settings.dockerHostCommandChecking": [
+    "正在检查 GitHub 最新正式版，获取版本号后将显示带 --tag 的宿主机升级命令…",
+    "Checking GitHub for the latest official release. The host upgrade command with --tag will appear once the version is detected…",
+  ],
+  "settings.dockerHostCommandPending": [
+    "暂未获取到最新正式版本号，暂不显示可复制升级命令。请检查网络或更新代理后点击「检查更新」。",
+    "The latest official release version is not available yet, so no copyable upgrade command is shown. Check your network or update proxy and click Check for updates.",
+  ],
+  "settings.dockerHostCommandOnlyHint": [
+    "该命令固定仅执行 ARTEX 升级（镜像摘要未变时自动跳过重复拉取）。出于安全隔离，控制台不会从网页直接向宿主机下发 Shell 命令；点击下方按钮后将立即复制命令，请粘贴到宿主机部署目录运行。",
+    "This command only runs the ARTEX upgrade (unchanged image digests are skipped automatically). For security isolation, the web console never runs arbitrary host shell commands; click below to copy this command and run it in your host deployment directory.",
+  ],
+  "settings.dockerHostPinnedTagWarning": [
+    "检测到当前 .env 将 ARTEX_TAG 写死为 {{tag}}，命令已自动带上 --tag {{target}}。若不带 --tag 直接执行 ./update.sh --upgrade，将会停留在 {{tag}}，不会自动跳到新版本。",
+    "Your .env pins ARTEX_TAG={{tag}}, so --tag {{target}} is added automatically. Running ./update.sh --upgrade without --tag stays on {{tag}} instead of moving to the newer release.",
+  ],
+  "settings.dockerHostProxyHelp": [
+    "优先沿用已保存的更新代理，也可在此直接修改。填入有效代理后，下方升级命令会自动带上代理环境变量，粘贴即可运行；点击「保存」可同步供检查更新复用。",
+    "Uses your saved update proxy by default and can be edited right here. A valid proxy is automatically included in the upgrade command below so you can paste and run it; click Save to reuse it for version checks too.",
+  ],
+  "settings.dockerHostProxyInvalid": [
+    "代理地址格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 加上有效主机和端口（留空表示直连）。",
+    "Invalid proxy URL. Use http://, https://, socks5://, or socks5h:// with a valid host and optional port (or leave empty for direct connection).",
+  ],
+  "settings.copyHostUpgradeCommand": ["复制升级命令", "Copy upgrade command"],
+  "settings.runHostUpgradeCommand": ["复制并在宿主机执行", "Copy to run on host"],
+  "settings.hostUpgradeCommandCopied": ["已复制", "Copied"],
+  "settings.hostUpgradeCommandCopiedWithDir": [
+    "已复制宿主机升级命令，请在宿主机目录 {{dir}} 中粘贴执行（不要在容器内执行）",
+    "Upgrade command copied. Paste and run it on the host in {{dir}} (not inside the container).",
+  ],
+  "settings.hostUpgradeCommandCopiedGeneric": [
+    "已复制宿主机升级命令，请在宿主机部署目录（含 update.sh 和 docker-compose.yml）中粘贴执行（不要在容器内执行）",
+    "Upgrade command copied. Paste and run it in your host deployment directory containing update.sh and docker-compose.yml (not inside the container).",
+  ],
+  "settings.hostUpgradeCopyFailed": [
+    "复制失败，请手动选中上方命令复制",
+    "Copy failed. Please select and copy the command above manually.",
+  ],
+  "settings.dockerBinaryOnlyTitle": ["仅更新主程序（次要操作）", "Control-plane binary only (secondary)"],
+  "settings.dockerBinaryOnlyUpdateTo": ["仅更新主程序到 {{version}}", "Update binary only to {{version}}"],
+  "settings.dockerBinaryOnlyUpdateNow": ["仅更新主程序", "Update binary only"],
   "settings.restarting": [
     "正在重启并应用新版本，请稍候（页面会自动刷新）…",
     "Restarting and applying the new version. Please wait; the page will reload automatically…",

@@ -42,7 +42,7 @@ func runGuardedBashBackground(tc *actool.ToolContext, cfg Config, command string
 		dir = scope.dir
 		scope.CloseFD()
 	}
-	env := append([]string{}, tc.Env...)
+	env := append([]string{}, EnsureTempEnv(tc.WorkingDir, tc.Env)...)
 	// Pass the command as data, not shell syntax in the trampoline.
 	env = append(env, backgroundExe+"="+exe, backgroundCommand+"="+command,
 		backgroundTimeout+"="+timeout.String(), backgroundCgroup+"="+dir,
@@ -156,6 +156,7 @@ func runGuardedBashBackgroundSandbox(tc *actool.ToolContext, mgr *sandbox.Manage
 		backgroundSandboxWorkDir+"="+containerWorkDir,
 		"ARTEX_SANDBOX_MODE=docker",
 		"ARTEX_DOCKER_HOST="+sbCfg.DockerHost,
+		"ARTEX_DOCKER_PROXY_TOKEN="+sbCfg.DockerToken,
 		"ARTEX_SANDBOX_IMAGE="+sbCfg.Image,
 		"ARTEX_SANDBOX_NETWORK="+sbCfg.Network,
 		"ARTEX_SANDBOX_RUNTIME="+sbCfg.Runtime,
