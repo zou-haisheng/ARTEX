@@ -4,6 +4,101 @@
 
 ## [Unreleased]
 
+## [0.3.44] - 2026-12-25
+
+### 安全合规
+
+- **敏感目标禁止红线支持在系统设置中开关（默认开启）**：在「系统设置 → Agent 行为」新增「敏感目标合规红线」开关及页头状态概览胶囊，后端通过 `prohibited_targets_enabled` 持久化并实时作用于所有 Agent（`planner`、`worker`、`mainagent`、`goals` 及全部对话/自定义 Agent）的系统提示词。
+- **关闭红线强制弹出法律与合规确认弹窗**：尝试关闭开关时拦截直接切换并弹出强提示弹窗，明确列出《网络安全法》《数据安全法》《刑法》等法律法规、事前书面授权范围限制及操作者/部署方责任自担声明，需勾选全部 3 项合规确认项后方可关闭；关闭状态下卡片与状态栏持续提示风险。
+
+### 升级说明
+
+- 本次仅修改 `artex` 控制面（Go 后端与内嵌前端），`artex-gateway` 与 `artex-sandbox` 镜像无变更（复用 `v0.3.43` / `v0.3.42` 镜像清单）。
+- 从 `v0.3.43` 升级：Docker 部署可直接执行 `./update.sh --upgrade --tag v0.3.44`（未变镜像将按摘要自动跳过拉取），也可直接在控制台「版本与更新」页面「仅更新主程序」。
+
+## [0.3.43] - 2026-12-23
+
+### 安全合规
+
+- **全局硬注入禁止敏感目标红线提示词**：在 `agent/prompt.go` 的统一系统提示词渲染入口中无条件追加不可编辑的合规红线，覆盖 `planner`、`worker`、`mainagent`、`goals` 及全部对话/自定义 Agent，严禁对政府（`*.gov`、`*.gov.*`、`*.gob.*`、`*.gouv.*`、`*.go.*`）、军警国防（`*.mil`、`*.mil.*`、`*.police.*`）、教育科研（`*.edu`、`*.edu.*`、`*.ac.*`、`*.sch.*`）、国际组织（`*.int`）、医疗应急及关键信息基础设施等敏感目标发起渗透测试、主动探测、扫描、利用或意图派发；存量数据库与 UI 自定义提示词不会覆盖该约束。
+
+### 构建与发布
+
+- **按变更复用网关与沙箱镜像**：`release.yml` 在发布新版本时自动检测 `artex-gateway` 与 `artex-sandbox` 构建输入相对上一正式版是否有变更；未变更时跳过重复构建，直接复用上一版本的多架构镜像清单重打标签。
+
+### 升级说明
+
+- 本次仅修改 `artex` 主程序本身，`artex-gateway` 与 `artex-sandbox` 镜像无变更（复用 `v0.3.42` 镜像清单）。
+- 从 `v0.3.42` 升级：Docker 部署可直接执行 `./update.sh --upgrade --tag v0.3.43`（未变镜像将按摘要自动跳过拉取），也可直接在控制台「版本与更新」页面一键更新主程序。
+
+## [0.3.42] - 2026-12-20
+
+### 问题修复
+
+- **全局代理异常误暂停任务与中断工具提示不准**：移除工具输出关键词触发，改为结构化传输层错误判定；增加探测合并（singleflight + 冷却时间），按任务代理路由隔离并不中断主对话，准确展示中断工具状态。
+- **`artex-perms` 初始化容器权限不足导致启动失败（#291）**：为 `artex-perms` 补充 `DAC_OVERRIDE` 能力，修复新装或从 v0.3.41 升级时无法读写 `0700` 数据目录 `.artex-owner` 标记的问题。
+- **空闲或查看历史任务时后台循环空转与高频查库（#290）**：任务进入终态后停止 planner/worker 循环，启动恢复与切换查看已暂停/终态任务时不再拉起循环，并在循环解析 LLM 前先判断任务状态，同时为 agent 与代理池配置查询增加缓存。
+- **透明代理网关 MITM 转发丢失原始目标地址与端口（#288）**：保留原始传输目标 `origIP:dstPort`，转发 HTTP/HTTPS 流量时不再按 `Host` / SNI 重新解析 DNS 或丢失非标准端口。
+- **沙箱模式下脚本审查无法读取 `/workspace` 路径（#294）**：通过受限宿主机根目录（`os.Root`）将容器 `/workspace` 脚本路径安全映射回宿主机工作区，避免频繁转人工审批并保持防符号链接/路径穿越隔离。
+
+### 功能变更
+
+- **移除 2026 年度总结报告**：清理 2026 年度总结报告相关的后端聚合逻辑、HTTP 接口、前端弹窗导出及国际化文案。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录执行：`./update.sh --upgrade --tag v0.3.42`。
+- **非 git 部署**须先用 v0.3.42 的 `docker-compose.yml` 覆盖本地文件（包含 `artex-perms` 的 `DAC_OVERRIDE` 修复），再执行上面的升级命令。
+
+## [0.3.41] - 2026-12-16
+
+### 安全修复（沙箱逃逸，强烈建议升级）
+
+修复一条可从任务沙箱逃逸到宿主机 root 的完整利用链：agent 经控制面进程内的交互 shell 拿到控制面容器 root，再利用 docker-socket-proxy 的符号链接挂载绕过与任意 GID exec，最终创建特权容器控制宿主机。
+
+- **控制面不再给 agent 本地 shell**：Docker 沙箱模式下不再注入在控制面进程内执行的 `shell_open` / `shell_send` 等交互 shell 工具，并通过会话级 `DisallowedTools` 禁用 SDK 自动注入的 `Monitor`（该策略在 bypass 模式之前生效）。
+- **docker-socket-proxy 挂载校验解析符号链接**：bind 源在 `ARTEX_HOST_DATA_DIR` 下逐级 `Lstat`，拒绝符号链接、不存在的路径与类型不符的文件；`docker-socket-proxy` 需只读挂载数据目录（compose 已配置，并授予只读遍历能力 `DAC_READ_SEARCH`）。
+- **docker-socket-proxy 只放行固定沙箱用户**：容器创建与 exec 仅允许 `ARTEX_SANDBOX_USER`（默认 `1000:1000`），不再接受任意非零 uid/gid（例如借用宿主机 docker 组 GID）。
+- **文件工具改为内核级目录约束**：沙箱 / 任务工作区的 Read、Write、Edit、MultiEdit、LS、Glob、Grep 全部经 `os.Root` 执行，沙箱预置或竞态替换的符号链接无法让控制面读写工作区之外的文件（此前 `Grep` 可经符号链接读出 `jwt.key`）。附件复制与附件读取同样改为 `os.Root`。
+- **控制面直连出站执行 SSRF 策略**：WebFetch（无代理或代理失败后的直连回退）与未配置代理的自定义 HTTP 工具，逐连接按录制代理的 SSRF 规则校验解析后的 IP，覆盖重定向与 DNS rebinding。
+- **子进程不再继承基础设施凭据**：本地 Bash、本地 MCP stdio、自定义命令工具的子进程环境中移除 `ARTEX_PG_DSN`、`ARTEX_DOCKER_PROXY_TOKEN`、`ARTEX_GATEWAY_TOKEN`、`POSTGRES_PASSWORD`、`ARTEX_PG_APP_PASSWORD`。
+
+### 纵深防御（部署变更）
+
+- **控制面容器以非 root 运行**：`artex` 服务以 `ARTEX_RUN_AS`（默认 `1000:1000`，须与 `ARTEX_SANDBOX_USER` 一致）运行，并启用 `cap_drop: ALL` 与 `no-new-privileges`；新增一次性服务 `artex-perms` 在启动前把 `./data` 与 `./skills` 的属主迁移到该用户（数据目录仅在属主变化时整体迁移一次）。镜像内 `/app` 归 `1000:1000`，页面「一键更新」仍可使用。
+- **Postgres 应用账号改为非超级用户**：新增一次性服务 `postgres-roles` 创建非超级用户 `ARTEX_PG_APP_USER`（默认 `artex_app`），并把 public 下的表、序列、视图、函数与类型属主转给它；控制面只拿该账号的 DSN，超级用户口令不再进入控制面容器。快照备份的 `pg_dump` 改为 `--no-owner --no-privileges`。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录执行：`./update.sh --upgrade --tag v0.3.41`。`update.sh` 会自动在 `.env` 中生成 `ARTEX_PG_APP_PASSWORD`。
+- **非 git 部署**须先用 v0.3.41 的 `docker-compose.yml`、`update.sh`、`scripts/deploy-lib.sh` 覆盖本地文件，再执行上面的升级命令；只更新镜像而沿用旧 compose 时上述部署层防护不会生效。
+- 首次启动会把 `./data` 的属主改为 `ARTEX_RUN_AS`（宿主机上通常对应 uid 1000 的用户）。
+- 曾运行过不受信任任务的部署，升级后建议轮换 `.env` 中的 `POSTGRES_PASSWORD`、`ARTEX_DOCKER_PROXY_TOKEN`、`ARTEX_GATEWAY_TOKEN`，并删除 `data/jwt.key` 让其重新生成（所有登录会话会失效）。
+
+## [0.3.40] - 2026-12-15
+
+### 问题修复
+
+- **导出证据 ZIP 缺少任务截图（#279，PR #280）**：导出器解析报告中的 `findings/screenshots/...` 时，除会话目录外也在 `data/tasks/*/` 下查找，任务产生的截图不再从 ZIP 中丢失。
+- **Markdown ZIP 中文文件名乱码（#234、#226，PR #211）**：漏洞报告文件名按 UTF-8 字符边界截断，不再切断多字节字符导致 zip 丢失 UTF-8 标志、解压后整串乱码。
+- **源码安装 `cp: server/webui/dist: No such file or directory`（#142、#117，PR #219）**：`install.sh` 复制前端产物前先创建目录。
+- **Docker 25+ 上沙箱无法启动（#283，PR #267）**：内置 Docker 客户端默认使用 Engine API 1.44（Docker 25 起拒绝 1.43），并可通过 `ARTEX_DOCKER_API_VERSION` 覆盖。
+- **任务 / agent 行为修复**：worker 系统提示告知本轮墙钟预算（PR #268）；目标拆解的质量规则改为代码内置、不随提示词编辑丢失（PR #266）；记录意图耗尽的原因（步数 / 墙钟 / 收尾打断）并展示给规划者（PR #261）；拒绝把总目标或任务描述原样作为子目标（PR #259）；`set_goals` 不再重复写入同一目标（PR #249）；种子意图改为描述第一步侦察而非整个目标（PR #258）；写报告时兼容传入漏洞行 ID 并在都不匹配时报错（PR #256）；本地模式下 `wget` 信任抓包代理 CA（PR #255）。
+- **工具进程清理（PR #248）**：取消 / 超时时一并清理调用 `setsid` 脱离进程组的子孙进程。
+
+### 功能优化
+
+- **仪表盘与工具历史查询降载（PR #265）**：工具历史先分页取 ID 再关联结果，计数与资产类型统计做 5 秒合并缓存，列表页在后台标签页暂停轮询；新增 `activity` 表两个部分索引。
+- **任务详情展示触发式 agent 会话（PR #254）**：supervisor / verifier / reporter 等触发式会话记录所属任务，并在任务详情的会话标签页中列出。
+- **前端构建可复现（PR #123）**：固定 `BUILD_ID`（默认取当前提交短哈希，可用 `ARTEX_BUILD_ID` 覆盖；无 `.git` 时回退 `artex`；覆盖值仅限字母、数字、点、下划线和连字符），同一提交重复构建的前端产物逐字节一致，便于与源码对账。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录（含 `update.sh` 与 `docker-compose.yml`）执行：
+  - `./update.sh --upgrade --tag v0.3.40`（若需代理可按页面生成命令在前面加上代理环境变量）
+- 首次启动会在 `activity` 表上创建两个索引，历史数据量大时启动会多花一些时间。
+- 宿主机 Docker 早于 25（Engine API 低于 1.44）时，请在 `.env` 设置 `ARTEX_DOCKER_API_VERSION=1.43`。
+
 ## [0.3.39] - 2026-12-09
 
 ### 功能优化

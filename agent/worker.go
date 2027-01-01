@@ -187,6 +187,26 @@ func (w *Worker) SetProxyProvider(fn func() string) { w.proxyAddrFn = fn }
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
+// wgetRCPathFor writes a wgetrc next to the MITM CA and returns its path. wget
+// reads neither SSL_CERT_FILE nor CURL_CA_BUNDLE, so every other tool in the
+// shell verified TLS through the recording proxy while a plain `wget https://…`
+// failed with a certificate error - the asymmetry that makes the failure look
+// random. wget does honour WGETRC, so point it at a config that names the CA.
+func wgetRCPathFor(caCert string) string {
+	if caCert == "" {
+		return ""
+	}
+	path := filepath.Join(filepath.Dir(caCert), "wgetrc")
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	body := "# written by ARTEX: trust the recording proxy CA" + "\n" + "ca_certificate = " + caCert + "\n" + "check_certificate = on" + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		return ""
+	}
+	return path
+}
+
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
 // directly when it is off) and, only when a MITM CA is present, makes the common
@@ -215,6 +235,9 @@ func proxyEnv(proxyAddr, caCert string) []string {
 			"GIT_SSL_CAINFO="+caCert,
 			"NODE_EXTRA_CA_CERTS="+caCert,
 		)
+		if wgetRC := wgetRCPathFor(caCert); wgetRC != "" {
+			env = append(env, "WGETRC="+wgetRC)
+		}
 	}
 	return env
 }
@@ -289,12 +312,24 @@ func ensureTmpDir(root string) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+// workerBudgetBlock tells the worker how much wall clock this run has. The budget is
+// enforced by the SDK (MaxDuration) whether the model knows it or not: when it hits,
+// the run is cut and the intent ends exhausted. Workers that never see the number
+// spend their last turns on a long tool and reach the cut with nothing written back,
+// which is how half the intents of a task ended as "exhausted" with no usable result.
+func workerBudgetBlock(budget time.Duration) string {
+	if budget <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n\nRUN BUDGET\nThis run has %d seconds of wall clock. Write a fact as soon as you confirm something: when the budget ends the run is cut mid-tool and anything not written is lost. Do not start a scan you cannot finish in that time.\n", int(budget.Seconds()))
+}
+
+func workerSystem(proxyAddr, caCert, dataDir, runDir string, runBudget time.Duration) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerBudgetBlock(runBudget)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -388,12 +423,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tmpDir := ""
 	sbMgr := sandbox.Default()
 	sandboxActive := sbMgr != nil && sbMgr.Enabled()
+	hostRoot := ""
 	if sandboxActive {
 		sbTarget := sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: strconv.FormatInt(taskID, 10)}
 		sbMgr.Acquire(sbTarget)
 		defer sbMgr.Release(sbTarget)
 		ctx = sandbox.WithTarget(ctx, sbTarget)
-		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		hostRoot = sbMgr.Config().LocalRootFor(sbTarget)
 		base = wrapSandboxFileTools(base, hostRoot, fmt.Sprintf("i%d", intent.ID))
 		displayRunDir = sandbox.HostToContainerPath(hostRoot, runDir)
 	} else {
@@ -403,6 +439,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	if sandboxActive {
+		ctx = intercept.WithReviewWorkspaceRoot(ctx, sandbox.ContainerWorkDir, hostRoot)
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, WorkDir: runDir, TmpDir: tmpDir})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
@@ -437,7 +476,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	} else if tmpDir != "" {
 		bashEnv = append(bashEnv, toolguard.TempEnvForDir(tmpDir)...)
 	}
-	sysBody := workerSystem(sysProxyAddr, sysCACert, sysDataDir, displayRunDir)
+	sysBody := workerSystem(sysProxyAddr, sysCACert, sysDataDir, displayRunDir, w.runTimeout)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -475,6 +514,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DynamicBoundary: boundary,
 		Tools:           append(tools, deepSeekTools(w.webSearch)...),
 		DeferredTools:   def.Deferred,
+		DisallowedTools: sandboxDisallowedTools(),
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM

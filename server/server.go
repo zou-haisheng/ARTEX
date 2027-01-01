@@ -142,13 +142,21 @@ type Server struct {
 	proxyPoolWG       sync.WaitGroup
 	proxyPoolProbeSem chan struct{}
 	proxyPoolTickMu   sync.Mutex
+	// proxyGate coalesces confirmation probes (singleflight + short TTL) so
+	// concurrent upstream errors cannot launch a probe storm.
+	proxyGateMu     sync.Mutex
+	proxyGateWait   chan struct{}
+	proxyGateResult egressProbeResult
+	proxyGateFor    string
+	proxyGateAt     time.Time
+	// proxyPauseMu guards the global proxy-pause cooldown.
+	proxyPauseMu     sync.Mutex
+	proxyPauseLastAt time.Time
 	// proxyProbe is injectable for deterministic reconnect race tests. Production
 	// servers leave it nil and use probeEgress directly.
 	proxyProbe  func(context.Context, string, string, []string, time.Duration) egressProbeResult
 	proxyRoutes *proxyRouteRuntime
 	side        *sideQuestionState
-	annualMu    sync.Mutex
-	annualCache map[int]annualReportCacheEntry
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -224,6 +232,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
+		agent.ProhibitedTargetsEnabled = func() bool {
+			return m.pg.GetBool(settingProhibitedTargetsEnabled, defaultProhibitedTargetsEnabled)
+		}
 		agent.OpsecEnabled = func() bool { return m.pg.GetBool(settingOpsecEnabled, false) }
 		agent.PromptOverride = func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
@@ -351,6 +362,7 @@ func (s *Server) Close() {
 		}
 	}
 }
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -374,13 +386,12 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 	}
 	go newScheduler(s).Run(s.ctx)
-	// Restore every task that had already been admitted before shutdown. Starting
-	// only the active UI task left other non-queued tasks counted as concurrency
-	// occupants without live loops, which could permanently block the persistent
-	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
+	// Restore every active task that had already been admitted before shutdown.
+	// Paused tasks stay stopped until explicitly resumed (startAdmittedTask calls
+	// engine.Run); queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if !lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -1219,10 +1230,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/sandbox/stop", s.stopTaskSandbox)
 	mux.HandleFunc("POST /api/tasks/{id}/sandbox/recreate", s.recreateTaskSandbox)
 
-	// 年度总结报告（纯聚合计数，无敏感明细）
-	mux.HandleFunc("GET /api/reports/annual", s.getAnnualReport)
-	mux.HandleFunc("POST /api/reports/annual/seen", s.markAnnualReportSeen)
-
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
@@ -1238,6 +1245,7 @@ func (s *Server) Handler() http.Handler {
 	top.Handle("/", s.requireBasicAuth(root))
 	return s.blockSandboxAdminAccess(top)
 }
+
 // --- handlers ---
 
 // health requires the optional Basic Auth gate but no admin JWT, and exposes no application fingerprints.
@@ -1635,9 +1643,12 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// resume the engine for the opened task (idempotent — no-op if already running).
-	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// 排队中/已暂停/已终态任务:仅设为活跃可查看,不启动引擎循环。
+	if t, ok := s.m.Task(req.ID); ok {
+		lifecycle := t.lifecycleSnapshot()
+		if !lifecycle.Queued && !lifecycle.Paused && !s.engine.IsPaused(t.ID) && !isTerminalStatus(lifecycle.Status) {
+			s.engine.Run(s.ctx, t)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -2051,7 +2062,7 @@ type createTaskReq struct {
 	WorkerCount          int              `json:"worker_count,omitempty"`     // 本任务 Worker 数;0/省略=用全局默认;上限50
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	ProxyRoute *ProxyRouteInput `json:"proxy_route,omitempty"` // 任务容器出口代理配置(inherit/direct/pool/proxy)
+	ProxyRoute     *ProxyRouteInput       `json:"proxy_route,omitempty"` // 任务容器出口代理配置(inherit/direct/pool/proxy)
 }
 
 // taskCreateError is a rejected task creation: an HTTP-style status plus a
@@ -2401,13 +2412,43 @@ func (s *Server) seed(t *Task, text string) {
 	// 消费掉而绕过 Run 的门控 → 种子任务仍误触发首轮。
 }
 
+// seedIntentSummary builds the text of the seed intent. The seed exists to start a
+// worker without waiting for a planner round, so it has to describe the FIRST
+// step, not the objective. With the objective as the task text a worker tries to
+// do everything in one run - it scans, downloads, pokes and reports nothing,
+// because no step was ever defined. The objective goes in as context, clearly
+// marked as such.
+func seedIntentSummary(goal, description string) string {
+	target := seedTargetHint(goal)
+	msg := "起始侦察：先盘点 " + target + " 的攻击面（域名解析、开放端口、HTTP 指纹与技术栈、可见入口），把发现逐条记录为事实，并给出下一步建议。不要试图在这一步完成整个目标。" + "\n" +
+		"任务目标（供参考，不要整体执行）：" + goal + "\n" + "任务描述：" + description
+	return msg
+}
+
+// seedTargetHint pulls the first URL or bare domain out of the goal so the intent
+// names a concrete target instead of a pronoun.
+func seedTargetHint(goal string) string {
+	for _, f := range strings.Fields(goal) {
+		c := strings.Trim(f, "，。,.();;:：()[]<>\u0022'")
+		c = strings.TrimPrefix(c, "https://")
+		c = strings.TrimPrefix(c, "http://")
+		if i := strings.IndexAny(c, "/?#"); i > 0 {
+			c = c[:i]
+		}
+		if strings.Contains(c, ".") && !strings.ContainsAny(c, " ") {
+			return c
+		}
+	}
+	return "目标"
+}
+
 // seedFirstIntent writes ONE open intent (summary = 描述+目标) into the task's
 // frontier at creation, so a worker can claim and run it immediately without first
 // waiting a planner round. Mirrors a planner top-level intent: it links from the
 // origin fact (RelDerivedFrom) so it still traces back to a fact node. Best-effort —
 // a failure just falls back to the normal planner-driven flow.
 func (s *Server) seedFirstIntent(t *Task) {
-	summary := fmt.Sprintf("完成任务目标：%s（任务：%s）", t.Goal, t.Description)
+	summary := seedIntentSummary(t.Goal, t.Description)
 	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
 	if err != nil {
 		log.Printf("[seed] task %s: 下发种子意图失败: %v", t.ID, err)
@@ -4077,14 +4118,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		count = matched
 	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
+		"enabled":             s.m.TrafficEnabled(), // reflect the capture toggle
 		"store_error_traffic": s.storeErrorTrafficEnabled(),
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"proxy":               s.m.ProxyAddr(),
+		"count":               count,   // total recorded (unfiltered)
+		"total":               matched, // rows matching the current filter (for pagination)
+		"page":                page,
+		"size":                size,
+		"exchanges":           trafficDTOs(ex),
 	})
 }
 
@@ -4271,6 +4312,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"browser_screenshot_enabled":           s.m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot),
 		"browser_screenshot_timestamp_enabled": s.m.pg.GetBool(settingScreenshotTimestamp, defaultScreenshotTimestamp),
 		"opsec_enabled":                        s.m.pg.GetBool(settingOpsecEnabled, false),
+		"prohibited_targets_enabled":           s.m.pg.GetBool(settingProhibitedTargetsEnabled, defaultProhibitedTargetsEnabled),
 		"agent_traffic_binding":                s.m.pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding),
 		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence),
 		db.SettingTaskAutoTitle:                s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
@@ -4367,17 +4409,18 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
-		BrowserScreenshot   *bool `json:"browser_screenshot_enabled"`
-		ScreenshotTimestamp *bool `json:"browser_screenshot_timestamp_enabled"`
-		OpsecEnabled        *bool `json:"opsec_enabled"`
-		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
-		TaskIntelligence    *bool `json:"task_intelligence_enabled"`
-		TaskAutoTitle       *bool `json:"task_auto_title_enabled"`
-		ChatAutoTitle       *bool `json:"chat_auto_title_enabled"`
-		CredentialAgent     *bool `json:"credential_agent_enabled"`
-		CredentialTraffic   *bool `json:"credential_traffic_binding"`
-		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		TrafficCapture           *bool `json:"traffic_capture"`
+		BrowserScreenshot        *bool `json:"browser_screenshot_enabled"`
+		ScreenshotTimestamp      *bool `json:"browser_screenshot_timestamp_enabled"`
+		OpsecEnabled             *bool `json:"opsec_enabled"`
+		ProhibitedTargetsEnabled *bool `json:"prohibited_targets_enabled"`
+		AgentTrafficBinding      *bool `json:"agent_traffic_binding"`
+		TaskIntelligence         *bool `json:"task_intelligence_enabled"`
+		TaskAutoTitle            *bool `json:"task_auto_title_enabled"`
+		ChatAutoTitle            *bool `json:"chat_auto_title_enabled"`
+		CredentialAgent          *bool `json:"credential_agent_enabled"`
+		CredentialTraffic        *bool `json:"credential_traffic_binding"`
+		LLMRecord                *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled       *bool         `json:"web_search_enabled"`
@@ -4607,6 +4650,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.OpsecEnabled != nil {
 		if err := s.m.pg.SetBool(settingOpsecEnabled, *req.OpsecEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ProhibitedTargetsEnabled != nil {
+		if err := s.m.pg.SetBool(settingProhibitedTargetsEnabled, *req.ProhibitedTargetsEnabled); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

@@ -77,7 +77,6 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
-  AnnualReport,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
@@ -1614,6 +1613,11 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
+  // Triggered agent conversations of one task (supervisor, verifier, reporter).
+  taskConversations: (taskId: number) =>
+    get<{ conversations: Conversation[]; total?: number }>(
+      `/conversations?task_id=${taskId}`,
+    ).then((r) => arr(r.conversations)),
   conversationsPage: (opts?: { page?: number; limit?: number; q?: string; agent_key?: string }) => {
     const p = new URLSearchParams();
     if (opts?.page != null) p.set("page", String(opts.page));
@@ -2099,10 +2103,4 @@ export const api = {
     del<{ deleted: string }>(`/proxy/routes/${encodeURIComponent(scope)}/${encodeURIComponent(ownerId)}`),
   updateGatewaySettings: (body: { udp_policy?: string; dns_upstream?: string; store_error_traffic?: boolean }) =>
     put<{ udp_policy: string; dns_upstream: string; store_error_traffic: boolean }>("/proxy/gateway/settings", body),
-
-  // ---- Annual Wrapped Report (#229) ----
-  annualReport: (year = 2026, refresh = false) =>
-    get<AnnualReport>(`/reports/annual?year=${year}${refresh ? "&refresh=1" : ""}`),
-  markAnnualReportSeen: (year = 2026) =>
-    post<{ ok: boolean; year: number; seen: boolean }>("/reports/annual/seen", { year }),
 };

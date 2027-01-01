@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -95,7 +96,37 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type agentCacheEntry struct {
+	agent *Agent
+}
+
+type DB struct {
+	*sql.DB
+
+	typeCountsMu    sync.Mutex
+	typeCounts      map[string]int
+	typeCountsUntil time.Time
+
+	commandCountsMu sync.Mutex
+	commandCounts   map[commandCountKey]*commandCountEntry
+
+	agentCacheMu  sync.RWMutex
+	agentCache    map[string]agentCacheEntry
+	agentCacheGen uint64
+}
+
+// Close clears in-memory read caches before closing the underlying database pool
+// so a closed handle never serves stale cached rows instead of surfacing errors.
+func (d *DB) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.invalidateAgentCache("")
+	if d.DB == nil {
+		return nil
+	}
+	return d.DB.Close()
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -152,7 +183,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -254,6 +285,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
+	d.invalidateAgentCache("")
 	// Seed the built-in browser (Playwright) MCP once — enabled by default for
 	// report reproduction screenshots, using Playwright's bundled Chromium rather
 	// than system Google Chrome. The traffic-capture toggle injects/strips the

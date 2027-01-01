@@ -143,10 +143,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		defer sbMgr.Release(sbTarget)
 		ctx = sandbox.WithTarget(ctx, sbTarget)
 		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		ctx = intercept.WithReviewWorkspaceRoot(ctx, sandbox.ContainerWorkDir, hostRoot)
 		base = wrapSandboxFileTools(base, hostRoot, "")
 		displayWorkDir = sandbox.ContainerWorkDir
 		displayDataDir = sandbox.ContainerWorkDir
 	} else {
+		ctx = intercept.WithReviewWorkspaceRoot(ctx, "", "")
 		tmpDir = ensureTmpDir(sessionWorkDir)
 		base = wrapLocalFileTools(base, sessionWorkDir, "")
 	}
@@ -184,6 +186,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DynamicBoundary: boundary,
 		Tools:           append(tools, deepSeekTools(ws)...),
 		DeferredTools:   def.Deferred,
+		DisallowedTools: sandboxDisallowedTools(),
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
